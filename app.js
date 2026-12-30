@@ -778,13 +778,6 @@
       return candidates[0];
     }
 
-      if (candidates.length === 0) return null;
-      candidates.sort(
-        (a, b) => a.matchIdx - b.matchIdx || a.penalty - b.penalty || a.len - b.len
-      );
-      return candidates[0];
-    }
-
     findButton(doc, word, fallback) {
       const re = new RegExp(word, 'i');
       const act = this.findAction(doc, [re], { formId: 'formPrincipal' });
