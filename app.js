@@ -82,6 +82,21 @@
     return s ? { source: s, formId: pick('f'), execute: pick('p'), render: pick('u') } : null;
   }
 
+  function parseJsfCljs(onclick) {
+    if (!onclick || !onclick.includes('jsfcljs')) return null;
+    const formMatch = onclick.match(/getElementById\(\s*['"]([^'"]+)['"]\s*\)/);
+    const paramsMatch = onclick.match(/\{([^}]+)\}/);
+    const params = {};
+    if (paramsMatch) {
+      const re = /['"]([^'"]+)['"]\s*:\s*['"]([^'"]*)['"]/g;
+      let m;
+      while ((m = re.exec(paramsMatch[1])) !== null) {
+        params[m[1]] = m[2];
+      }
+    }
+    return { formId: formMatch ? formMatch[1] : '', params };
+  }
+
   function sessionExpiredError(msg = 'Sesión vencida en CEMIC.') {
     const err = new Error(msg);
     err.sessionExpired = true;
@@ -266,11 +281,19 @@
 
   class CookieJar {
     constructor() {
-      this.cookies = []; // { host, domainOnly, path, name, value }
+      this.cookies = []; // { host, domainOnly, path, name, value, seq }
+      this.seq = 0;
     }
 
     clear() {
       this.cookies = [];
+      this.seq = 0;
+    }
+
+    normalizePath(p) {
+      const s = String(p || '/').trim() || '/';
+      const withLead = s.startsWith('/') ? s : `/${s}`;
+      return withLead.length > 1 ? withLead.replace(/\/+$/, '') : '/';
     }
 
     saveFromProxyHeader(targetUrl, headerValue) {
@@ -283,7 +306,9 @@
         list = [headerValue];
       }
       const u = new URL(targetUrl);
-      const defaultPath = u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1) || '/';
+      const defaultPath = this.normalizePath(
+        u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1) || '/'
+      );
 
       for (const raw of list) {
         if (!raw) continue;
@@ -304,7 +329,7 @@
           const idx = attr.indexOf('=');
           const k = (idx >= 0 ? attr.slice(0, idx) : attr).trim().toLowerCase();
           const v = idx >= 0 ? attr.slice(idx + 1).trim() : '';
-          if (k === 'path' && v) path = v;
+          if (k === 'path' && v) path = this.normalizePath(v);
           if (k === 'domain' && v) {
             host = v.replace(/^\./, '').toLowerCase();
             domainOnly = false;
@@ -320,11 +345,15 @@
           }
         }
 
-        this.cookies = this.cookies.filter(
-          (c) => !(c.name === name && c.path === path && c.host === host)
-        );
+        const isJsession = name.toLowerCase() === 'jsessionid';
+        this.cookies = this.cookies.filter((c) => {
+          if (isJsession && c.name.toLowerCase() === 'jsessionid' && c.host === host) {
+            return false;
+          }
+          return !(c.name === name && c.path === path && c.host === host);
+        });
         if (!expired) {
-          this.cookies.push({ host, domainOnly, path, name, value });
+          this.cookies.push({ host, domainOnly, path, name, value, seq: ++this.seq });
         }
       }
     }
@@ -332,16 +361,22 @@
     headerFor(targetUrl) {
       const u = new URL(targetUrl);
       const reqHost = u.hostname.toLowerCase();
-      const matched = this.cookies.filter((c) => {
-        const hostOk = c.domainOnly
-          ? reqHost === c.host
-          : reqHost === c.host || reqHost.endsWith('.' + c.host);
-        if (!hostOk) return false;
-        if (u.pathname === c.path) return true;
-        const prefix = c.path.endsWith('/') ? c.path : `${c.path}/`;
-        return u.pathname.startsWith(prefix);
-      });
+      const matched = this.cookies
+        .filter((c) => {
+          const hostOk = c.domainOnly
+            ? reqHost === c.host
+            : reqHost === c.host || reqHost.endsWith('.' + c.host);
+          if (!hostOk) return false;
+          if (c.path === '/' || u.pathname === c.path) return true;
+          return u.pathname.startsWith(`${c.path}/`);
+        })
+        .sort((a, b) => b.path.length - a.path.length || b.seq - a.seq);
       return matched.map((c) => `${c.name}=${c.value}`).join('; ');
+    }
+
+    summary() {
+      if (this.cookies.length === 0) return 'ninguna';
+      return this.cookies.map((c) => `${c.name}@${c.path}`).join(', ');
     }
   }
 
@@ -359,6 +394,7 @@
       this.jar = new CookieJar();
       this.lastUrl = '';
       this.lastActivity = 0;
+      this.loggedInAt = 0;
       this.homeHtml = null;
       this.homeUrl = '';
     }
@@ -447,26 +483,55 @@
       return m ? m[1].trim() : '';
     }
 
-    isSessionExpired(raw) {
-      if (!raw) return false;
+    detectSessionExpiry(raw) {
+      if (!raw) return '';
       const redir = this.extractRedirect(raw);
-      if (redir && /login\.faces/i.test(redir)) return true;
-      const err = this.extractError(raw);
-      if (/ViewExpiredException/i.test(err)) return true;
-      if (!raw.includes('<partial-response') && /<input[^>]*type=["']password["']/i.test(raw)) return true;
-      return false;
-    }
-
-    assertSession(raw) {
-      if (this.isSessionExpired(raw)) {
-        throw sessionExpiredError('La sesión de CEMIC venció (IdleMonitor 3 min).');
+      if (redir && /login\.faces/i.test(redir)) {
+        return `redirect a ${redir}`;
       }
       const err = this.extractError(raw);
-      if (err) throw new Error(`Error del portal CEMIC: ${err}`);
+      if (/ViewExpiredException/i.test(err)) {
+        return err;
+      }
+      if (!raw.includes('<partial-response') && /<input[^>]*type=["']password["']/i.test(raw)) {
+        const doc = parseHtml(raw);
+        const onLoginUrl = /login\.faces/i.test(this.lastUrl || '');
+        const hasMainForm = doc.querySelector('form#formPrincipal') !== null;
+        if (onLoginUrl || !hasMainForm) {
+          return `pantalla de login (URL: ${this.lastUrl || '?'}, título: "${(doc.title || '').trim()}")`;
+        }
+      }
+      return '';
     }
 
-    vsHtml(html) {
-      const el = parseHtml(html).querySelector('input[name="javax.faces.ViewState"]');
+    isSessionExpired(raw) {
+      return Boolean(this.detectSessionExpiry(raw));
+    }
+
+    assertSession(raw, stepName = '') {
+      const reason = this.detectSessionExpiry(raw);
+      if (reason) {
+        const where = stepName ? ` en [${stepName}]` : '';
+        throw sessionExpiredError(
+          `La sesión de CEMIC venció${where}: ${reason} (cookies: ${this.jar.summary()}).`
+        );
+      }
+      const err = this.extractError(raw);
+      if (err) {
+        const where = stepName ? ` en [${stepName}]` : '';
+        throw new Error(`Error del portal CEMIC${where}: ${err}`);
+      }
+    }
+
+    vsHtml(html, formEl = null) {
+      if (formEl) {
+        const scoped = formEl.querySelector('input[name="javax.faces.ViewState"]');
+        if (scoped) return scoped.getAttribute('value');
+      }
+      const doc = parseHtml(html);
+      const main = doc.querySelector('form#formPrincipal input[name="javax.faces.ViewState"]');
+      if (main) return main.getAttribute('value');
+      const el = doc.querySelector('input[name="javax.faces.ViewState"]');
       return el ? el.getAttribute('value') : null;
     }
 
@@ -551,7 +616,7 @@
     findAction(doc, regexes, opts = {}) {
       const scope = opts.formEl || (opts.formId ? doc.getElementById(opts.formId) : null) || doc;
       const selector = opts.allowDiv
-        ? 'button, input[type="submit"], a, [role="button"], [onclick*="PrimeFaces.ab"]'
+        ? 'button, input[type="submit"], a, [role="button"], [onclick*="PrimeFaces.ab"], [onclick*="jsfcljs"]'
         : 'button, input[type="submit"], a, [role="button"]';
       const nodes = Array.from(scope.querySelectorAll(selector));
       const candidates = [];
@@ -566,22 +631,38 @@
         const matchIdx = regexes.findIndex((re) => re.test(text));
         if (matchIdx === -1) continue;
 
-        const ab = parsePrimeFacesAb(el.getAttribute('onclick') || '');
-        const source = ab?.source || el.getAttribute('name') || el.id || '';
-        if (!source) continue;
+        const onclick = el.getAttribute('onclick') || '';
+        const href = el.getAttribute('href') || '';
+        const ab = parsePrimeFacesAb(onclick);
+        const cljs = !ab ? parseJsfCljs(onclick) : null;
+        const source =
+          ab?.source ||
+          (cljs ? Object.keys(cljs.params)[0] || el.getAttribute('name') || el.id || '' : '') ||
+          el.getAttribute('name') ||
+          el.id ||
+          '';
+        const isNavLink = tag === 'a' && href && !/^#|^javascript:/i.test(href);
+        if (!source && !isNavLink) continue;
 
-        const form = (ab?.formId && doc.getElementById(ab.formId)) || el.closest('form') || null;
-        const formId = ab?.formId || form?.id || opts.formId || '';
+        const form =
+          (ab?.formId && doc.getElementById(ab.formId)) ||
+          (cljs?.formId && doc.getElementById(cljs.formId)) ||
+          el.closest('form') ||
+          null;
+        const formId = ab?.formId || cljs?.formId || form?.id || opts.formId || '';
         const penalty =
           (this.isHiddenOrMobile(el) ? 10 : 0) +
-          (tag === 'div' || tag === 'span' ? 2 : 0) +
-          (ab || tag === 'button' || tag === 'input' || tag === 'a' ? 0 : 3);
+          (tag === 'div' || tag === 'span' ? 4 : 0) +
+          (ab || cljs || isNavLink || tag === 'button' || tag === 'input' || tag === 'a' ? 0 : 3);
 
         candidates.push({
           el,
           form,
           formId,
           source,
+          href: isNavLink ? href : '',
+          cljsParams: cljs?.params || null,
+          isAjax: Boolean(ab) || !cljs,
           execute: ab?.execute || '',
           render: ab?.render || '',
           matchIdx,
@@ -746,7 +827,7 @@
       return m;
     }
 
-    async step(source, valueChange, render, formMap, vs, overObj) {
+    async step(source, valueChange, render, formMap, vs, overObj, stepName = '') {
       const d = new Map();
       d.set('javax.faces.partial.ajax', 'true');
       d.set('javax.faces.source', source);
@@ -763,7 +844,7 @@
       d.set('formPrincipal', 'formPrincipal');
       d.set('javax.faces.ViewState', vs);
       const xml = await this.post(this.urlWiz, Array.from(d.entries()), this.urlWiz);
-      this.assertSession(xml);
+      this.assertSession(xml, stepName);
       return xml;
     }
 
@@ -795,7 +876,7 @@
       const userName = userInput?.getAttribute('name') || userInput?.id || 'j_idt15';
       const passName = passInput?.getAttribute('name') || passInput?.id || 'j_idt17';
       const btnId = ab?.source || btn?.getAttribute('name') || btn?.id || 'j_idt19';
-      const vs = this.vsHtml(html) || 'stateless';
+      const vs = this.vsHtml(html, loginForm) || 'stateless';
 
       const d = new Map();
       if (loginForm) {
@@ -822,12 +903,15 @@
         const target = new URL(redir, postUrl).toString();
         const landed = await this.get(target);
         const landedDoc = parseHtml(landed);
+        const landedUrl = this.lastUrl || target;
+        const onLogin = /login\.faces/i.test(landedUrl);
         const hasPass = landedDoc.querySelector('input[type="password"]') !== null;
         const hasVs = this.vsHtml(landed) !== null;
-        if (hasVs && !hasPass) {
+        if (!onLogin && hasVs && !hasPass) {
           this.homeHtml = landed;
-          this.homeUrl = this.lastUrl || target;
+          this.homeUrl = landedUrl;
           this.lastActivity = Date.now();
+          this.loggedInAt = Date.now();
           return;
         }
       }
@@ -836,18 +920,19 @@
       const checkDoc = parseHtml(check);
       const hasPass = checkDoc.querySelector('input[type="password"]') !== null;
       const hasVs = this.vsHtml(check) !== null;
-      if (!hasVs || hasPass) {
+      if (/login\.faces/i.test(this.lastUrl || '') || !hasVs || hasPass) {
         const msg = (parseHtml(this.extractNonVsHtml(loginResp)).body?.textContent || '')
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 150);
         throw new Error(
           `El portal no aceptó el usuario/contraseña (o cambió la página). ` +
-            `Título: "${checkDoc.title}"; pide clave: ${hasPass}; ViewState: ${hasVs}.` +
+            `Título: "${checkDoc.title}"; URL: ${this.lastUrl || '?'}; pide clave: ${hasPass}; ViewState: ${hasVs}.` +
             (msg ? ` Respuesta: ${msg}` : '')
         );
       }
       this.lastActivity = Date.now();
+      this.loggedInAt = Date.now();
     }
 
     wizardReady(doc) {
@@ -880,40 +965,58 @@
         hUrl = this.lastUrl || this.urlHome;
       }
       if (this.isSessionExpired(hHtml) || !this.vsHtml(hHtml)) {
-        await this.login();
-        if (this.homeHtml) {
-          hHtml = this.homeHtml;
-          hUrl = this.homeUrl || this.urlHome;
-          this.homeHtml = null;
-          this.homeUrl = '';
-        }
+        return await this.get(this.urlProx);
       }
 
-      if (hHtml) {
-        const homeDoc = parseHtml(hHtml);
-        const vsHome = this.vsHtml(hHtml);
-        const actTurnos = this.findAction(
-          homeDoc,
-          [/^turnos$/, /\bturnos\b/],
-          { allowDiv: true }
-        );
-        if (vsHome && actTurnos) {
-          const actionAttr = actTurnos.form?.getAttribute('action') || '';
-          const postUrl = actionAttr ? new URL(actionAttr, hUrl).toString() : hUrl;
-          const fields = actTurnos.form ? this.formFields(homeDoc, actTurnos.form) : new Map();
-          fields.set('javax.faces.partial.ajax', 'true');
-          fields.set('javax.faces.source', actTurnos.source);
-          fields.set('javax.faces.partial.execute', actTurnos.execute || '@all');
-          if (actTurnos.render) fields.set('javax.faces.partial.render', actTurnos.render);
-          fields.set(actTurnos.source, actTurnos.source);
-          if (actTurnos.formId) fields.set(actTurnos.formId, actTurnos.formId);
-          fields.set('javax.faces.ViewState', vsHome);
+      const homeDoc = parseHtml(hHtml);
+      const actTurnos = this.findAction(
+        homeDoc,
+        [/^turnos$/, /\bturnos\b/],
+        { allowDiv: true }
+      );
 
-          const hResp = await this.post(postUrl, Array.from(fields.entries()), hUrl);
+      if (actTurnos && actTurnos.href && /proximosturnos\.faces/i.test(actTurnos.href)) {
+        return await this.get(new URL(actTurnos.href, hUrl).toString());
+      }
+
+      if (actTurnos && actTurnos.form) {
+        const vsForm = this.vsHtml(hHtml, actTurnos.form) || this.vsHtml(hHtml);
+        if (vsForm) {
+          const actionAttr = actTurnos.form.getAttribute('action') || '';
+          const postUrl = actionAttr ? new URL(actionAttr, hUrl).toString() : hUrl;
+          const fields = this.formFields(homeDoc, actTurnos.form);
+          if (actTurnos.cljsParams) {
+            for (const [k, v] of Object.entries(actTurnos.cljsParams)) fields.set(k, v);
+          } else if (actTurnos.source) {
+            fields.set(actTurnos.source, actTurnos.source);
+          }
+          if (actTurnos.formId) fields.set(actTurnos.formId, actTurnos.formId);
+          fields.set('javax.faces.ViewState', vsForm);
+
+          let hResp;
+          if (actTurnos.isAjax) {
+            fields.set('javax.faces.partial.ajax', 'true');
+            fields.set('javax.faces.source', actTurnos.source);
+            fields.set('javax.faces.partial.execute', actTurnos.execute || '@all');
+            if (actTurnos.render) fields.set('javax.faces.partial.render', actTurnos.render);
+            hResp = await this.post(postUrl, Array.from(fields.entries()), hUrl);
+          } else {
+            hResp = await this.request(postUrl, 'POST', Array.from(fields.entries()), {
+              'X-Proxy-Referer': hUrl,
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            });
+          }
+
           if (!this.isSessionExpired(hResp)) {
             const redir = this.extractRedirect(hResp);
             if (redir) {
               return await this.get(new URL(redir, postUrl).toString());
+            }
+            if (
+              !hResp.includes('<partial-response') &&
+              (/proximosturnos/i.test(this.lastUrl || '') || /solicitar\s+turno/i.test(hResp))
+            ) {
+              return hResp;
             }
           }
         }
@@ -929,11 +1032,9 @@
       }
 
       const r0 = await this.openProximosTurnos();
-      this.assertSession(r0);
+      this.assertSession(r0, 'GET proximosturnos.faces');
       const proxUrl = this.lastUrl || this.urlProx;
       const doc0 = parseHtml(r0);
-      const vs0 = this.vsHtml(r0);
-      if (!vs0) throw new Error('No pude leer proximosturnos.faces (sin ViewState).');
 
       const actNuevo =
         this.findAction(
@@ -946,22 +1047,38 @@
           [/solicitar\s+turno/, /\bsolicitar\b/, /nuevo\s+turno/, /\bnuevo\b/]
         );
 
+      const vs0 = this.vsHtml(r0, actNuevo?.form || null);
+      if (!vs0) throw new Error(`No pude leer proximosturnos.faces (sin ViewState; URL: ${proxUrl}).`);
+
       const btnNuevo = actNuevo?.source || 'formPrincipal:j_idt57';
       const formId = actNuevo?.formId || 'formPrincipal';
       const actionAttr = actNuevo?.form?.getAttribute('action') || '';
       const postUrl = actionAttr ? new URL(actionAttr, proxUrl).toString() : this.urlProx;
 
       const fields = this.formFields(doc0, actNuevo?.form || null);
-      fields.set('javax.faces.partial.ajax', 'true');
-      fields.set('javax.faces.source', btnNuevo);
-      fields.set('javax.faces.partial.execute', actNuevo?.execute || '@all');
-      if (actNuevo?.render) fields.set('javax.faces.partial.render', actNuevo.render);
-      fields.set(btnNuevo, btnNuevo);
+      if (actNuevo?.cljsParams) {
+        for (const [k, v] of Object.entries(actNuevo.cljsParams)) fields.set(k, v);
+      } else {
+        fields.set(btnNuevo, btnNuevo);
+      }
       fields.set(formId, formId);
       fields.set('javax.faces.ViewState', vs0);
 
-      const pResp = await this.post(postUrl, Array.from(fields.entries()), proxUrl);
-      this.assertSession(pResp);
+      let pResp;
+      if (!actNuevo || actNuevo.isAjax) {
+        fields.set('javax.faces.partial.ajax', 'true');
+        fields.set('javax.faces.source', btnNuevo);
+        fields.set('javax.faces.partial.execute', actNuevo?.execute || '@all');
+        if (actNuevo?.render) fields.set('javax.faces.partial.render', actNuevo.render);
+        pResp = await this.post(postUrl, Array.from(fields.entries()), proxUrl);
+      } else {
+        pResp = await this.request(postUrl, 'POST', Array.from(fields.entries()), {
+          'X-Proxy-Referer': proxUrl,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        });
+      }
+
+      this.assertSession(pResp, `POST Solicitar Turno (${btnNuevo})`);
       const redir = this.extractRedirect(pResp);
       let html;
       if (redir) {
@@ -972,7 +1089,7 @@
         html = await this.get(this.urlWiz);
       }
 
-      this.assertSession(html);
+      this.assertSession(html, 'GET nuevoturno.faces');
       const doc = parseHtml(html);
       const vs = this.vsHtml(html);
       if (!vs) throw new Error('No pude abrir el asistente de turnos (sin ViewState).');
@@ -992,7 +1109,15 @@
       const btn =
         this.findAction(w.doc, [/^siguiente$/, /\bsiguiente\b/], { formId: 'formPrincipal' })?.source ||
         'formPrincipal:j_idt85';
-      const r2 = await this.step(btn, false, 'formPrincipal', this.formFields(w.doc), w.vs, {});
+      const r2 = await this.step(
+        btn,
+        false,
+        'formPrincipal',
+        this.formFields(w.doc),
+        w.vs,
+        {},
+        `Paso 1 -> Siguiente (${btn})`
+      );
       w.vs = this.vsXml(r2) || w.vs;
       w.doc = this.formDocFromXml(r2);
 
@@ -1033,7 +1158,8 @@
         this.renderTipo,
         this.formFields(w.doc),
         w.vs,
-        { [tipoName]: tipoValue }
+        { [tipoName]: tipoValue },
+        `Paso 2 -> Tipo ${tipoValue}`
       );
       w.vs = this.vsXml(r3) || w.vs;
       w.doc = this.formDocFromXml(r3);
@@ -1045,7 +1171,9 @@
       try {
         x = await this.toDoctors();
       } catch (e) {
-        if (!e || !e.sessionExpired) throw e;
+        const canRetry =
+          e && e.sessionExpired && (!this.loggedInAt || Date.now() - this.loggedInAt > 20000);
+        if (!canRetry) throw e;
         await this.login();
         x = await this.toDoctors();
       }
@@ -1081,7 +1209,15 @@
         [x.ds.name]: match[1],
       };
 
-      const r4 = await this.step(x.ds.src, true, this.renderTipo, this.formFields(w.doc), w.vs, base2);
+      const r4 = await this.step(
+        x.ds.src,
+        true,
+        this.renderTipo,
+        this.formFields(w.doc),
+        w.vs,
+        base2,
+        'Paso 2 -> Profesional'
+      );
       w.vs = this.vsXml(r4) || w.vs;
       w.doc = this.formDocFromXml(r4);
       let lastXml = r4;
@@ -1109,7 +1245,15 @@
 
       if (found.esp && !found.prest && found.esp.first) {
         over[found.esp.name] = found.esp.cur || found.esp.first;
-        const r4b = await this.step(found.esp.src, true, this.renderTipo, this.formFields(w.doc), w.vs, over);
+        const r4b = await this.step(
+          found.esp.src,
+          true,
+          this.renderTipo,
+          this.formFields(w.doc),
+          w.vs,
+          over,
+          'Paso 2 -> Especialidad'
+        );
         w.vs = this.vsXml(r4b) || w.vs;
         w.doc = this.formDocFromXml(r4b);
         lastXml = r4b;
@@ -1131,7 +1275,15 @@
       const btn2 =
         this.findAction(w.doc, [/^siguiente$/, /\bsiguiente\b/], { formId: 'formPrincipal' })?.source ||
         'formPrincipal:j_idt140';
-      const r5 = await this.step(btn2, false, 'formPrincipal popupPrestacionSinTurno', this.formFields(w.doc), w.vs, over);
+      const r5 = await this.step(
+        btn2,
+        false,
+        'formPrincipal popupPrestacionSinTurno',
+        this.formFields(w.doc),
+        w.vs,
+        over,
+        `Paso 2 -> Siguiente (${btn2})`
+      );
       let vs = this.vsXml(r5) || w.vs;
 
       const fechas = this.parseDates(r5);
@@ -1154,7 +1306,7 @@
             ['javax.faces.ViewState', vs],
           ];
           const r = await this.post(this.urlWiz, dd, this.urlWiz);
-          if (this.isSessionExpired(r)) throw sessionExpiredError();
+          this.assertSession(r, `Calendario dateSelect (${f})`);
           vs = this.vsXml(r) || vs;
           out.push(...this.parseTurnos(r, f));
         } catch (e) {
@@ -1189,7 +1341,7 @@
               ['javax.faces.ViewState', vs],
             ];
             const rv = await this.post(this.urlWiz, dv, this.urlWiz);
-            if (this.isSessionExpired(rv)) throw sessionExpiredError();
+            this.assertSession(rv, `Calendario viewChange (${nm}/${ny})`);
             vs = this.vsXml(rv) || vs;
             const nextDates = this.parseDates(rv).filter((d) => parseInt(d.split('-')[1], 10) === nm);
             for (const f of nextDates.slice(0, 10)) {
@@ -1249,1126 +1401,4 @@
 
     urlOf(path, params) {
       const u = new URL(this.base + path);
-      for (const [k, v] of params || []) u.searchParams.append(k, v);
-      return u.toString();
-    }
-
-    async getText(url, token) {
-      const resp = await proxiedFetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'Accept-Language': 'es-AR,es;q=0.9',
-          Authorization: `Bearer ${token}`,
-        },
-        timeoutMs: 30000,
-      });
-      const text = (await resp.text()).trim();
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 160)}`);
-      }
-      return text;
-    }
-
-    toArr(text) {
-      if (!text) return [];
-      if (text.startsWith('[')) return JSON.parse(text);
-      const o = JSON.parse(text);
-      return o.contenido || o.turnos || [];
-    }
-
-    findToken(o) {
-      if (!o || typeof o !== 'object') return null;
-      for (const k of ['token', 'accessToken', 'access_token', 'authorization']) {
-        const v = o[k];
-        if (typeof v === 'string' && v && v !== 'null') return v.replace(/^Bearer /, '');
-      }
-      if (o.data && typeof o.data === 'object') {
-        const v = o.data.token;
-        if (typeof v === 'string' && v && v !== 'null') return v.replace(/^Bearer /, '');
-      }
-      return null;
-    }
-
-    async login() {
-      const body = {
-        apiKey: this.c.apiKey,
-        tipodoc: this.c.tipoDoc,
-        usrLoginName: null,
-        documento: this.c.documento,
-        password: this.c.password,
-        device: {
-          bloqueado: false,
-          recordar: true,
-          deviceid: makeUuid(),
-          messagingid: '',
-          devicename: 'Win32',
-          platform: 'web',
-        },
-        recaptchaResponse: null,
-        recaptchaSiteKey: null,
-        recaptchaAction: null,
-      };
-      const resp = await proxiedFetch(`${this.base}/v0/auth-login`, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Accept-Language': 'es-AR,es;q=0.9',
-          'Content-Type': 'application/json; charset=utf-8',
-        },
-        body: JSON.stringify(body),
-        timeoutMs: 30000,
-      });
-      const text = await resp.text();
-      if (!resp.ok) {
-        throw new Error(`Login Swiss Medical falló (HTTP ${resp.status}). Revisá documento y contraseña.`);
-      }
-      const json = JSON.parse(text);
-      const token = this.findToken(json);
-      if (!token) throw new Error('Login OK pero no encontré el token en la respuesta.');
-      return { token, json };
-    }
-
-    flatten(o, path, out) {
-      if (o !== null && typeof o === 'object') {
-        if (Array.isArray(o)) {
-          const lim = Math.min(o.length, 3);
-          for (let i = 0; i < lim; i++) this.flatten(o[i], `${path}[${i}]`, out);
-        } else {
-          for (const k of Object.keys(o)) {
-            this.flatten(o[k], path ? `${path}.${k}` : k, out);
-          }
-        }
-      } else {
-        const last = path.split('.').pop() || '';
-        const key = last.split('[')[0];
-        out.push({ path, key, value: o === null || o === undefined ? 'null' : String(o) });
-      }
-    }
-
-    jwtClaims(token) {
-      try {
-        const part = token.split('.')[1];
-        if (!part) return null;
-        let b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-        while (b64.length % 4) b64 += '=';
-        const raw = atob(b64);
-        const bytes = new Uint8Array(raw.length);
-        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-        return JSON.parse(new TextDecoder('utf-8').decode(bytes));
-      } catch {
-        return null;
-      }
-    }
-
-    detect(entries, namesSet) {
-      const hit = entries.find(
-        (e) => namesSet.has(e.key.toLowerCase()) && e.value.trim() && e.value !== 'null'
-      );
-      return hit ? hit.value : null;
-    }
-
-    describe(entries) {
-      const show = ['contra', 'inte', 'prepaga', 'afil', 'plan', 'nro', 'numero', 'id'];
-      return entries
-        .slice(0, 60)
-        .map((e) => {
-          const k = e.key.toLowerCase();
-          return show.some((s) => k.includes(s)) && !k.includes('token')
-            ? `${e.path} = ${e.value.slice(0, 40)}`
-            : e.path;
-        })
-        .join('\n');
-    }
-
-    async planFromCredencial(token, prepaga, contrato, inte) {
-      try {
-        const url = this.urlOf(
-          `/v2/credencial/obtener-vigente-grupo-familiar/prepaga/${encodeURIComponent(prepaga)}/contra/${encodeURIComponent(contrato)}`,
-          [['inte', inte]]
-        );
-        const o = JSON.parse(await this.getText(url, token));
-        const val = String(o.planCodi || '').trim();
-        return val || null;
-      } catch {
-        return null;
-      }
-    }
-
-    async ctx() {
-      if (this.cached) return this.cached;
-      const sess = await this.login();
-      const entries = [];
-      this.flatten(sess.json, '', entries);
-      const claims = this.jwtClaims(sess.token);
-      if (claims) this.flatten(claims, 'jwt', entries);
-
-      const contrato =
-        this.c.contrato ||
-        this.detect(entries, CONTRATO_KEYS) ||
-        (() => {
-          throw new Error(
-            'Login correcto, pero no pude detectar tu contrato de afiliado automáticamente. ' +
-              'Cargalo a mano en "Avanzado". Campos que devuelve el login:\n' +
-              this.describe(entries)
-          );
-        })();
-
-      const inte = this.c.inte || this.detect(entries, INTE_KEYS) || '01';
-      const prepaga = this.detect(entries, new Set(['prepaga'])) || '0';
-      let plan = this.c.plan;
-      if (!plan) {
-        plan =
-          (await this.planFromCredencial(sess.token, prepaga, contrato, inte)) ||
-          (entries.find(
-            (e) => PLAN_KEYS.has(e.key.toLowerCase()) && /^[A-Za-z]{2,5}\d{1,4}$/.test(e.value)
-          )?.value) ||
-          'SMG20';
-      }
-
-      this.cached = { token: sess.token, contrato, inte, plan };
-      return this.cached;
-    }
-
-    async connect() {
-      const x = await this.ctx();
-      return `Contrato ${x.contrato} · integrante ${x.inte} · plan ${x.plan}`;
-    }
-
-    async searchPrestadores(q) {
-      const x = await this.ctx();
-      const text = await this.getText(
-        this.urlOf('/v1/turnos/cartilla/prestadoresPorPlan/obtener', [
-          ['q', q],
-          ['plan', x.plan],
-          ['contrato', x.contrato],
-          ['integrante', x.inte],
-          ['maximo', '20'],
-          ['pagina', '1'],
-        ]),
-        x.token
-      );
-      return this.toArr(text).map((o) => ({
-        id: String(o.id),
-        nombre: String(o.descripcion || '').trim(),
-        tipo: String(o.tipo || ''),
-        especialidades: Array.isArray(o.especialidades)
-          ? o.especialidades.map((e) => [String(e.id), String(e.descripcion || '').trim()])
-          : [],
-      }));
-    }
-
-    async practicas(idPrestador, idEspecialidad) {
-      const x = await this.ctx();
-      const text = await this.getText(
-        this.urlOf('/v1/turnos/cartilla/practicasPorPrestador/obtener', [
-          ['idPrestador', idPrestador],
-          ['codigoPlan', x.plan],
-          ['idEspecialidad', idEspecialidad],
-        ]),
-        x.token
-      );
-      return this.toArr(text).map((o) => [String(o.id), String(o.descripcion || '').trim()]);
-    }
-
-    async centros(idPrestacion) {
-      const x = await this.ctx();
-      const text = await this.getText(
-        this.urlOf('/v0/maestros/centros', [
-          ['prestacion', idPrestacion],
-          ['plan', x.plan],
-        ]),
-        x.token
-      );
-      return this.toArr(text).map((o) => {
-        const id = String(o.id);
-        const name = String(o.razon_social || '').trim() || String(o.nombre_abreviado || '').trim();
-        return [id, name || `Centro ${id}`];
-      });
-    }
-
-    params(x, s) {
-      const l = [
-        ['id_prestacion_smg', s.prestacionId],
-        ['inte_afiliado', x.inte],
-        ['contrato_afiliado', x.contrato],
-        ['id_modalidad_turno', this.c.modalidad],
-      ];
-      if (s.prestadorId && s.prestadorId.trim()) l.push(['id_prestador', s.prestadorId]);
-      if (s.centros && s.centros.trim()) l.push(['centros_seleccionados', s.centros]);
-      return l;
-    }
-
-    async fechasConTurnos(x, s) {
-      const today = localToday();
-      try {
-        const p = this.params(x, s);
-        p.push(['fecha_desde', formatLocalDate(today)]);
-        p.push(['fecha_hasta', formatLocalDate(addDays(today, this.c.days - 1))]);
-        const text = await this.getText(
-          this.urlOf('/V1.2/turnos/consulta/totalizadoresDeTurnos/obtener', p),
-          x.token
-        );
-        const arr = JSON.parse(text).totalizadores || [];
-        const out = [];
-        for (const t of arr) {
-          if (Number(t.cantidad_turnos || 0) > 0) {
-            const f = String(t.fecha || '').slice(0, 10);
-            if (f) out.push(f);
-          }
-        }
-        return out;
-      } catch {
-        const lim = Math.min(this.c.days, 14);
-        const fallback = [];
-        for (let i = 0; i < lim; i++) fallback.push(formatLocalDate(addDays(today, i)));
-        return fallback;
-      }
-    }
-
-    async turnosDelDia(x, s, fecha) {
-      const p = this.params(x, s);
-      p.push(['fecha', fecha]);
-      const text = await this.getText(
-        this.urlOf('/V1.2/turnos/consulta/turnosPorDia/obtener', p),
-        x.token
-      );
-      return this.toArr(text).filter((o) => o && typeof o === 'object');
-    }
-
-    async fetch(searches) {
-      const x = await this.ctx();
-      const slots = new Map();
-      const errors = [];
-      for (const s of searches) {
-        try {
-          const fechas = await this.fechasConTurnos(x, s);
-          for (const f of fechas) {
-            const list = await this.turnosDelDia(x, s, f);
-            for (const t of list) {
-              const id = String(t.id_turno || '').trim() || hashCode(JSON.stringify(t));
-              const ap = String(t.apellido_profesional || '').trim();
-              const nom = String(t.nombre_profesional || '').trim();
-              const who =
-                [ap, nom].filter((v) => v && v !== 'null').join(' ') || s.label;
-              const dir = String(t.direccion || '').trim();
-              const prest = String(t.nombre_prestador || '').trim();
-              const sede = prest + (dir && dir !== 'null' ? ` (${dir})` : '');
-              const fecha = String(t.fecha_turno || '').slice(0, 10) || f;
-              const hora = String(t.hora_turno || '').slice(0, 5);
-              slots.set(`sm|${id}`, { id: `sm|${id}`, fecha, hora, who, sede, source: 'Swiss Medical' });
-            }
-          }
-        } catch (e) {
-          errors.push(`${s.label}: ${e.message || e}`);
-        }
-      }
-      return {
-        slots: Array.from(slots.values()),
-        errors,
-        info: `Contrato ${x.contrato} · plan ${x.plan}`,
-      };
-    }
-  }
-
-  // ==================== Notificaciones & Sonido ====================
-
-  async function notify(title, body, tag = 'turnosbot') {
-    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-    const opts = {
-      body,
-      tag,
-      renotify: true,
-      icon: './icon-192.png',
-      badge: './icon-192.png',
-    };
-    try {
-      if ('serviceWorker' in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg && typeof reg.showNotification === 'function') {
-          await reg.showNotification(title, opts);
-          return;
-        }
-      }
-    } catch {
-      // caer al constructor estándar
-    }
-    try {
-      new Notification(title, opts);
-    } catch {
-      // Android Chrome exige Service Worker para notificaciones
-    }
-  }
-
-  function playChime() {
-    if (!Store.soundEnabled) return;
-    try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      const now = ctx.currentTime;
-      [660, 880].forEach((freq, i) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.08, now + i * 0.16);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.16 + 0.15);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now + i * 0.16);
-        osc.stop(now + i * 0.16 + 0.16);
-      });
-    } catch {
-      // ignorar si audio está bloqueado
-    }
-  }
-
-  // ==================== Checker (port de Monitor.kt) ====================
-
-  let runningCheck = false;
-
-  async function runAllChecks() {
-    if (runningCheck) return Store.lastLog;
-    runningCheck = true;
-    const lines = [`Última búsqueda: ${stampAR()}`];
-    const displaySlots = [];
-    let ran = false;
-    let foundAnyNew = false;
-
-    const processProvider = async (name, tag, slots, errors, seenSet, saveSeen) => {
-      const fresh = slots.filter((sl) => !seenSet.has(sl.id));
-      const freshIds = new Set(fresh.map((sl) => sl.id));
-      const currentSet = new Set(slots.map((sl) => sl.id));
-      const nextSeen = errors.length === 0 ? currentSet : new Set([...seenSet, ...currentSet]);
-      saveSeen(nextSeen);
-
-      lines.push(`${name}: ${slots.length} turnos disponibles, ${fresh.length} nuevos.`);
-      for (const e of errors.slice(0, 3)) lines.push(`  ⚠ ${e}`);
-      for (const sl of slots) {
-        displaySlots.push({ ...sl, isNew: freshIds.has(sl.id) });
-      }
-      if (fresh.length > 0) {
-        foundAnyNew = true;
-        const more = fresh.length > 8 ? `\n…y ${fresh.length - 8} más` : '';
-        await notify(
-          `${name}: ${fresh.length} turno(s) nuevo(s)`,
-          fresh.slice(0, 8).map(slotLine).join('\n') + more,
-          `turnos-${tag}`
-        );
-      }
-    };
-
-    const failProvider = async (name, tag, err, lastErr, saveErr) => {
-      const msg = err?.message || String(err);
-      lines.push(`${name}: error — ${msg}`);
-      if (msg !== lastErr) {
-        await notify(`Error en ${name}`, msg, `err-${tag}`);
-        saveErr(msg);
-      }
-    };
-
-    try {
-      if (Store.cemicEnabled && Store.cemicUser.trim() && Store.cemicDoctors.length > 0) {
-        ran = true;
-        try {
-          const client = new CemicClient(Store.cemicUser.trim(), Store.cemicPass);
-          await client.login();
-          const res = await client.fetch(Store.cemicDoctors);
-          await processProvider(
-            'CEMIC', 'cemic', res.slots, res.errors, Store.seenCemic,
-            (s) => { Store.seenCemic = s; }
-          );
-          Store.errCemic = '';
-        } catch (e) {
-          await failProvider('CEMIC', 'cemic', e, Store.errCemic, (v) => { Store.errCemic = v; });
-        }
-      }
-
-      if (Store.smEnabled && Store.smDoc.trim() && Store.smPass && Store.swissSearches.length > 0) {
-        ran = true;
-        try {
-          const client = new SwissClient(Store.swissConfig());
-          const res = await client.fetch(Store.swissSearches);
-          await processProvider(
-            'Swiss Medical', 'sm', res.slots, res.errors, Store.seenSm,
-            (s) => { Store.seenSm = s; }
-          );
-          Store.errSm = '';
-        } catch (e) {
-          await failProvider('Swiss Medical', 'sm', e, Store.errSm, (v) => { Store.errSm = v; });
-        }
-      }
-
-      if (!ran) {
-        lines.push('Nada para buscar: activá y configurá CEMIC y/o Swiss Medical.');
-      }
-
-      displaySlots.sort((a, b) => `${a.fecha} ${a.hora}`.localeCompare(`${b.fecha} ${b.hora}`));
-      const out = lines.join('\n');
-      Store.lastLog = out;
-      Store.lastSlots = displaySlots;
-      if (foundAnyNew) playChime();
-      return out;
-    } finally {
-      runningCheck = false;
-    }
-  }
-
-  // ==================== Auto-chequeo en pestaña + Wake Lock ====================
-
-  let pollTimer = null;
-  let nextCheckAt = null;
-  let wakeLockObj = null;
-
-  async function applyWakeLock() {
-    const supported = 'wakeLock' in navigator && typeof navigator.wakeLock.request === 'function';
-    const note = $('wakeLockNote');
-    if (!supported) {
-      note.textContent = 'No disponible en este navegador';
-      $('homeWakeLock').disabled = true;
-      return;
-    }
-    if (Store.wakeLock && Store.monitoring) {
-      try {
-        if (!wakeLockObj) {
-          wakeLockObj = await navigator.wakeLock.request('screen');
-          wakeLockObj.addEventListener('release', () => { wakeLockObj = null; });
-        }
-        note.textContent = 'Pantalla bloqueada encendida mientras la app esté visible';
-      } catch {
-        note.textContent = 'No se pudo activar Wake Lock en este momento';
-      }
-    } else {
-      if (wakeLockObj) {
-        try { await wakeLockObj.release(); } catch {}
-        wakeLockObj = null;
-      }
-      note.textContent = 'Útil si dejás el celular vigilando en un cargador';
-    }
-  }
-
-  function updateAutoUi() {
-    const badge = $('autoBadge');
-    const nextEl = $('nextCheckText');
-    if (Store.monitoring) {
-      badge.textContent = `Activo · ${Store.intervalMin}m`;
-      badge.className = 'badge badge-live';
-      nextEl.textContent = nextCheckAt
-        ? `${pad2(nextCheckAt.getHours())}:${pad2(nextCheckAt.getMinutes())}`
-        : '—';
-    } else {
-      badge.textContent = 'En pausa';
-      badge.className = 'badge badge-muted';
-      nextEl.textContent = '—';
-    }
-  }
-
-  function schedulePolling(runImmediately = false) {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (!Store.monitoring) {
-      nextCheckAt = null;
-      updateAutoUi();
-      applyWakeLock();
-      return;
-    }
-    const ms = Store.intervalMin * 60 * 1000;
-    nextCheckAt = new Date(Date.now() + ms);
-    updateAutoUi();
-    applyWakeLock();
-
-    const tick = async () => {
-      nextCheckAt = new Date(Date.now() + ms);
-      updateAutoUi();
-      await triggerManualCheck();
-    };
-    if (runImmediately) triggerManualCheck();
-    pollTimer = setInterval(tick, ms);
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && Store.monitoring && Store.wakeLock) {
-      applyWakeLock();
-    }
-  });
-
-  // ==================== Helpers de UI ====================
-
-  const $ = (id) => document.getElementById(id);
-
-  function el(tag, attrs = {}, ...children) {
-    const node = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) {
-      if (k === 'className') node.className = v;
-      else if (k === 'textContent') node.textContent = v;
-      else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
-      else if (v !== undefined && v !== null) node.setAttribute(k, v);
-    }
-    for (const ch of children) {
-      if (ch === null || ch === undefined) continue;
-      node.appendChild(typeof ch === 'string' ? document.createTextNode(ch) : ch);
-    }
-    return node;
-  }
-
-  function updateNotifStatus() {
-    const st = $('notifStatus');
-    if (typeof Notification === 'undefined') {
-      st.textContent = 'Este navegador no soporta notificaciones web.';
-      return;
-    }
-    if (Notification.permission === 'granted') {
-      st.textContent = '✓ Notificaciones permitidas.';
-    } else if (Notification.permission === 'denied') {
-      st.textContent = '✗ Notificaciones bloqueadas. Habilitalas desde la configuración del sitio en Chrome.';
-    } else {
-      st.textContent = 'Tocá "Permitir notificaciones" para recibir avisos cuando haya turnos nuevos.';
-    }
-  }
-
-  function renderSlots() {
-    const list = Store.lastSlots || [];
-    $('slotsCountBadge').textContent = `${list.length} turno${list.length === 1 ? '' : 's'}`;
-    const box = $('slotsList');
-    box.replaceChildren();
-    for (const sl of list.slice(0, 60)) {
-      const top = el(
-        'div',
-        { className: 'slot-top' },
-        el('span', { textContent: `${sl.fecha} ${sl.hora} · ${sl.source || ''}`.trim() }),
-        sl.isNew ? el('span', { className: 'badge badge-new', textContent: 'NUEVO' }) : null
-      );
-      const who = el('div', { textContent: sl.who || '' });
-      const meta = sl.sede ? el('div', { className: 'slot-meta', textContent: sl.sede }) : null;
-      box.appendChild(el('div', { className: `slot-item${sl.isNew ? ' is-new' : ''}` }, top, who, meta));
-    }
-    if (list.length > 60) {
-      box.appendChild(el('p', { className: 'hint', textContent: `…y ${list.length - 60} turnos más.` }));
-    }
-  }
-
-  async function triggerManualCheck() {
-    const btn = $('btnRunNow');
-    btn.disabled = true;
-    $('homeLog').textContent = 'Buscando...';
-    const out = await runAllChecks();
-    $('homeLog').textContent = out;
-    renderSlots();
-    btn.disabled = false;
-  }
-
-  function updateProxyBanner() {
-    const missing = !Store.proxyUrl;
-    $('proxyWarning').hidden = !missing;
-    if (missing) {
-      $('proxySection').hidden = false;
-      $('btnToggleProxy').setAttribute('aria-expanded', 'true');
-      $('proxyChevron').textContent = '▴';
-    }
-  }
-
-  // ==================== UI: CEMIC ====================
-
-  function renderCemicDoctors() {
-    const all = Store.cemicDoctorList || [];
-    const selected = new Set(Store.cemicDoctors || []);
-    $('cemicSelectedText').textContent =
-      selected.size === 0
-        ? 'Seguidos: ninguno'
-        : `Seguidos (${selected.size}): ${Array.from(selected).sort((a, b) => a.localeCompare(b, 'es')).join('; ')}`;
-
-    const wrap = $('cemicFilterWrap');
-    wrap.hidden = all.length === 0;
-    const q = norm($('cemicFilter').value);
-    const filtered = q ? all.filter((n) => norm(n).includes(q)) : all;
-
-    const list = $('cemicDoctorsList');
-    list.replaceChildren();
-    for (const name of filtered) {
-      const cb = el('input', { type: 'checkbox' });
-      cb.checked = selected.has(name);
-      const toggle = () => {
-        const cur = new Set(Store.cemicDoctors || []);
-        if (cur.has(name)) cur.delete(name);
-        else cur.add(name);
-        Store.cemicDoctors = Array.from(cur);
-        renderCemicDoctors();
-      };
-      cb.addEventListener('change', toggle);
-      list.appendChild(el('label', { className: 'check-row' }, cb, el('span', { textContent: name })));
-    }
-  }
-
-  // ==================== UI: Swiss Medical ====================
-
-  const smState = {
-    busy: false,
-    prestadores: [],
-    selP: null,
-    selEsp: null,
-    practicas: [],
-    selPr: null,
-    centrosAll: [],
-    selCentros: new Set(),
-  };
-
-  function saveSmFields() {
-    Store.smDoc = $('smDoc').value.trim();
-    Store.smPass = $('smPass').value;
-    Store.smTipoDoc = $('smTipoDoc').value.trim() || 'DU';
-    Store.smContrato = $('smContrato').value.trim();
-    Store.smInte = $('smInte').value.trim();
-    Store.smPlan = $('smPlan').value.trim();
-    Store.smModalidad = $('smModalidad').value.trim() || '3';
-    Store.smDays = String($('smDays').value || '30').replace(/\D/g, '');
-    Store.smApiKey = $('smApiKey').value.trim() || '3aac1ef4b691c7cdc1de';
-    Store.smPrestacion = $('smManualPrest').value.trim();
-    Store.smCentros = $('smManualCentros').value.trim();
-  }
-
-  function resetSmFlow() {
-    smState.prestadores = [];
-    smState.selP = null;
-    smState.selEsp = null;
-    smState.practicas = [];
-    smState.selPr = null;
-    smState.centrosAll = [];
-    smState.selCentros = new Set();
-    renderSmPicker();
-  }
-
-  async function smOp(label, fn) {
-    smState.busy = true;
-    $('btnSmConnect').disabled = true;
-    $('btnSmSearch').disabled = true;
-    $('smStatus').textContent = label;
-    try {
-      saveSmFields();
-      await fn();
-    } catch (e) {
-      $('smStatus').textContent = `✗ ${e.message || e}`;
-    } finally {
-      smState.busy = false;
-      $('btnSmConnect').disabled = false;
-      $('btnSmSearch').disabled = $('smQuery').value.trim().length < 2;
-    }
-  }
-
-  function renderSmSearches() {
-    const arr = Store.swissSearches || [];
-    $('smSearchesCount').textContent = String(arr.length);
-    const box = $('smSearchesList');
-    box.replaceChildren();
-    if (arr.length === 0) {
-      box.appendChild(el('p', { className: 'hint', textContent: 'Todavía no guardaste búsquedas.' }));
-      return;
-    }
-    arr.forEach((s, idx) => {
-      const btn = el('button', {
-        type: 'button',
-        className: 'btn btn-outline btn-sm',
-        textContent: 'Quitar',
-        onClick: () => {
-          const next = Store.swissSearches.filter((_, i) => i !== idx);
-          Store.swissSearches = next;
-          renderSmSearches();
-        },
-      });
-      box.appendChild(el('div', { className: 'saved-row' }, el('span', { textContent: s.label }), btn));
-    });
-  }
-
-  function renderSmPicker() {
-    const box = $('smPicker');
-    box.replaceChildren();
-    const p = smState.selP;
-
-    const pickPractica = (pr) => {
-      smState.selPr = pr;
-      smOp('Cargando sedes...', async () => {
-        const l = await new SwissClient(Store.swissConfig()).centros(pr[0]);
-        smState.centrosAll = l;
-        smState.selCentros = new Set();
-        $('smStatus').textContent =
-          l.length === 0
-            ? 'No hay sedes para esa práctica. Podés guardar igual.'
-            : 'Marcá las sedes que te sirven (si no marcás ninguna, busca en todas).';
-        renderSmPicker();
-      });
-    };
-
-    const pickEsp = (prest, esp) => {
-      smState.selEsp = esp;
-      smOp('Cargando prácticas...', async () => {
-        const l = await new SwissClient(Store.swissConfig()).practicas(prest.id, esp[0]);
-        smState.practicas = l;
-        $('smStatus').textContent = l.length === 0 ? 'Sin prácticas para esa especialidad.' : 'Elegí la práctica:';
-        renderSmPicker();
-      });
-    };
-
-    const pickPrestador = (prest) => {
-      smState.selP = prest;
-      smState.selEsp = null;
-      smState.practicas = [];
-      smState.selPr = null;
-      smState.centrosAll = [];
-      smState.selCentros = new Set();
-      if (prest.especialidades.length === 1) {
-        pickEsp(prest, prest.especialidades[0]);
-      } else if (prest.especialidades.length === 0) {
-        $('smStatus').textContent = 'Ese prestador no tiene especialidades cargadas.';
-        renderSmPicker();
-      } else {
-        $('smStatus').textContent = 'Elegí la especialidad:';
-        renderSmPicker();
-      }
-    };
-
-    if (!p) {
-      for (const x of smState.prestadores) {
-        const label = x.tipo && x.tipo.trim() ? `${x.nombre} (${x.tipo})` : x.nombre;
-        box.appendChild(
-          el('button', {
-            type: 'button',
-            className: 'btn btn-outline pick-btn',
-            textContent: label,
-            onClick: () => pickPrestador(x),
-          })
-        );
-      }
-      return;
-    }
-
-    box.appendChild(el('p', { className: 'hint', textContent: `Elegido: ${p.nombre}` }));
-    if (!smState.selEsp) {
-      for (const e of p.especialidades) {
-        box.appendChild(
-          el('button', {
-            type: 'button',
-            className: 'btn btn-outline pick-btn',
-            textContent: e[1],
-            onClick: () => pickEsp(p, e),
-          })
-        );
-      }
-    } else {
-      box.appendChild(el('p', { className: 'hint', textContent: `Especialidad: ${smState.selEsp[1]}` }));
-      if (!smState.selPr) {
-        for (const pr of smState.practicas) {
-          box.appendChild(
-            el('button', {
-              type: 'button',
-              className: 'btn btn-outline pick-btn',
-              textContent: pr[1],
-              onClick: () => pickPractica(pr),
-            })
-          );
-        }
-      } else {
-        box.appendChild(el('p', { className: 'hint', textContent: `Práctica: ${smState.selPr[1]}` }));
-        for (const c of smState.centrosAll) {
-          const cb = el('input', { type: 'checkbox' });
-          cb.checked = smState.selCentros.has(c[0]);
-          cb.addEventListener('change', () => {
-            if (cb.checked) smState.selCentros.add(c[0]);
-            else smState.selCentros.delete(c[0]);
-          });
-          box.appendChild(el('label', { className: 'check-row' }, cb, el('span', { textContent: c[1] })));
-        }
-        box.appendChild(
-          el('button', {
-            type: 'button',
-            className: 'btn btn-primary',
-            textContent: 'Guardar búsqueda',
-            onClick: () => {
-              const sedes =
-                smState.selCentros.size === 0
-                  ? 'todas las sedes'
-                  : smState.centrosAll
-                      .filter((c) => smState.selCentros.has(c[0]))
-                      .map((c) => c[1])
-                      .join(', ');
-              const next = [
-                ...Store.swissSearches,
-                {
-                  label: `${p.nombre} — ${smState.selPr[1]} — ${sedes}`,
-                  prestadorId: p.id,
-                  prestacionId: smState.selPr[0],
-                  centros: Array.from(smState.selCentros).join(','),
-                },
-              ];
-              Store.swissSearches = next;
-              resetSmFlow();
-              renderSmSearches();
-              $('smStatus').textContent = '✓ Búsqueda guardada.';
-            },
-          })
-        );
-      }
-    }
-    box.appendChild(
-      el('button', {
-        type: 'button',
-        className: 'btn btn-outline',
-        textContent: 'Cancelar',
-        onClick: resetSmFlow,
-      })
-    );
-  }
-
-  // ==================== Inicialización ====================
-
-  function loadValuesIntoForm() {
-    $('proxyUrl').value = Store.proxyUrl;
-    $('proxyKey').value = Store.proxyKey;
-    $('homeMonitoring').checked = Store.monitoring;
-    $('homeInterval').value = String(Store.intervalMin);
-    $('homeWakeLock').checked = Store.wakeLock;
-    $('homeSound').checked = Store.soundEnabled;
-    $('homeLog').textContent = Store.lastLog;
-
-    $('cemicEnabled').checked = Store.cemicEnabled;
-    $('cemicUser').value = Store.cemicUser;
-    $('cemicPass').value = Store.cemicPass;
-
-    $('smEnabled').checked = Store.smEnabled;
-    $('smDoc').value = Store.smDoc;
-    $('smPass').value = Store.smPass;
-    $('smTipoDoc').value = Store.smTipoDoc;
-    $('smContrato').value = Store.smContrato;
-    $('smInte').value = Store.smInte;
-    $('smPlan').value = Store.smPlan;
-    $('smModalidad').value = Store.smModalidad;
-    $('smDays').value = Store.smDays;
-    $('smApiKey').value = Store.smApiKey;
-    $('smManualPrest').value = Store.smPrestacion;
-    $('smManualCentros').value = Store.smCentros;
-
-    updateProxyBanner();
-    updateNotifStatus();
-    renderSlots();
-    renderCemicDoctors();
-    renderSmSearches();
-    $('btnSmAddManual').disabled = !$('smManualPrest').value.trim();
-  }
-
-  function bindEvents() {
-    // Tabs
-    document.querySelectorAll('.tab').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.dataset.tab;
-        document.querySelectorAll('.tab').forEach((b) => {
-          const active = b.dataset.tab === target;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', String(active));
-        });
-        document.querySelectorAll('.tab-panel').forEach((p) => {
-          p.classList.toggle('active', p.id === `tab-${target}`);
-        });
-      });
-    });
-
-    // Show/hide password toggles
-    document.querySelectorAll('[data-toggle-secret]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const input = $(btn.dataset.toggleSecret);
-        if (!input) return;
-        const showing = input.type === 'text';
-        input.type = showing ? 'password' : 'text';
-        btn.textContent = showing ? '👁' : '🙈';
-      });
-    });
-
-    // Inicio
-    $('homeMonitoring').addEventListener('change', (e) => {
-      Store.monitoring = e.target.checked;
-      schedulePolling(false);
-    });
-    $('homeInterval').addEventListener('change', (e) => {
-      Store.intervalMin = parseInt(e.target.value, 10) || 15;
-      if (Store.monitoring) schedulePolling(false);
-      else updateAutoUi();
-    });
-    $('homeWakeLock').addEventListener('change', (e) => {
-      Store.wakeLock = e.target.checked;
-      applyWakeLock();
-    });
-    $('homeSound').addEventListener('change', (e) => {
-      Store.soundEnabled = e.target.checked;
-    });
-    $('btnRunNow').addEventListener('click', triggerManualCheck);
-    $('btnNotifPerm').addEventListener('click', async () => {
-      if (typeof Notification === 'undefined') return updateNotifStatus();
-      await Notification.requestPermission();
-      updateNotifStatus();
-      if (Notification.permission === 'granted') {
-        await notify('Turnos Bot', 'Las notificaciones quedaron activadas.', 'turnos-test');
-      }
-    });
-    $('btnResetSeen').addEventListener('click', () => {
-      Store.resetSeen();
-      const msg = 'Listo: la próxima búsqueda va a avisar todos los turnos disponibles como nuevos.';
-      Store.lastLog = msg;
-      $('homeLog').textContent = msg;
-    });
-
-    // Proxy section
-    $('btnToggleProxy').addEventListener('click', () => {
-      const body = $('proxySection');
-      const open = body.hidden;
-      body.hidden = !open;
-      $('btnToggleProxy').setAttribute('aria-expanded', String(open));
-      $('proxyChevron').textContent = open ? '▴' : '▾';
-    });
-    $('proxyUrl').addEventListener('input', () => {
-      Store.proxyUrl = $('proxyUrl').value;
-      updateProxyBanner();
-    });
-    $('proxyKey').addEventListener('input', () => {
-      Store.proxyKey = $('proxyKey').value;
-    });
-    $('btnTestProxy').addEventListener('click', async () => {
-      const st = $('proxyStatus');
-      Store.proxyUrl = $('proxyUrl').value;
-      Store.proxyKey = $('proxyKey').value;
-      updateProxyBanner();
-      if (!Store.proxyUrl) {
-        st.textContent = '✗ Pegá primero la URL del Worker.';
-        return;
-      }
-      st.textContent = 'Probando conexión con el proxy...';
-      try {
-        const resp = await proxiedFetch('https://portaldeautogestion.cemic.edu.ar/AGP/', {
-          method: 'GET',
-          timeoutMs: 15000,
-        });
-        st.textContent = `✓ Proxy operativo (respuesta HTTP ${resp.status}).`;
-      } catch (e) {
-        st.textContent = `✗ ${e.message || e}`;
-      }
-    });
-
-    // CEMIC
-    $('cemicEnabled').addEventListener('change', (e) => { Store.cemicEnabled = e.target.checked; });
-    $('cemicUser').addEventListener('input', (e) => { Store.cemicUser = e.target.value.trim(); });
-    $('cemicPass').addEventListener('input', (e) => { Store.cemicPass = e.target.value; });
-    $('cemicFilter').addEventListener('input', renderCemicDoctors);
-    $('btnCemicConnect').addEventListener('click', async () => {
-      const btn = $('btnCemicConnect');
-      const st = $('cemicStatus');
-      btn.disabled = true;
-      Store.cemicUser = $('cemicUser').value.trim();
-      Store.cemicPass = $('cemicPass').value;
-      const client = new CemicClient(Store.cemicUser, Store.cemicPass);
-      try {
-        st.textContent = 'Paso 1 de 2: validando usuario y contraseña...';
-        await client.login();
-      } catch (e) {
-        st.textContent = `✗ Login incorrecto: ${e.message || e}`;
-        btn.disabled = false;
-        return;
-      }
-      try {
-        st.textContent = '✓ Login correcto.\nPaso 2 de 2: cargando profesionales...';
-        const names = await client.listDoctors();
-        Store.cemicDoctorList = names;
-        renderCemicDoctors();
-        st.textContent = `✓ Login correcto.\n✓ ${names.length} profesionales. Marcá los que querés seguir.`;
-      } catch (e) {
-        st.textContent = `✓ Login correcto.\n✗ No pude cargar profesionales: ${e.message || e}`;
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    // Swiss Medical
-    $('smEnabled').addEventListener('change', (e) => { Store.smEnabled = e.target.checked; });
-    ['smDoc', 'smPass', 'smTipoDoc', 'smContrato', 'smInte', 'smPlan', 'smModalidad', 'smDays', 'smApiKey', 'smManualPrest', 'smManualCentros']
-      .forEach((id) => {
-        $(id).addEventListener('input', () => {
-          saveSmFields();
-          if (id === 'smManualPrest') {
-            $('btnSmAddManual').disabled = !$('smManualPrest').value.trim();
-          }
-        });
-      });
-
-    $('smQuery').addEventListener('input', () => {
-      $('btnSmSearch').disabled = smState.busy || $('smQuery').value.trim().length < 2;
-    });
-
-    $('btnSmConnect').addEventListener('click', () => {
-      smOp('Validando usuario y contraseña...', async () => {
-        const info = await new SwissClient(Store.swissConfig()).connect();
-        $('smStatus').textContent = `✓ Login correcto. ${info}`;
-      });
-    });
-
-    $('btnSmSearch').addEventListener('click', () => {
-      const q = $('smQuery').value.trim();
-      if (q.length < 2) return;
-      resetSmFlow();
-      smOp(`Buscando "${q}"...`, async () => {
-        const r = await new SwissClient(Store.swissConfig()).searchPrestadores(q);
-        smState.prestadores = r;
-        $('smStatus').textContent =
-          r.length === 0 ? `Sin resultados para "${q}".` : `${r.length} resultado(s). Elegí uno:`;
-        renderSmPicker();
-      });
-    });
-
-    $('btnSmAdvanced').addEventListener('click', () => {
-      const box = $('smAdvancedBox');
-      const open = box.hidden;
-      box.hidden = !open;
-      $('btnSmAdvanced').textContent = open ? 'Ocultar avanzado' : 'Mostrar avanzado';
-    });
-
-    $('btnSmAddManual').addEventListener('click', () => {
-      saveSmFields();
-      const prestId = $('smManualPrest').value.trim();
-      if (!prestId) return;
-      const name = $('smManualName').value.trim() || `Prestación ${prestId}`;
-      Store.swissSearches = [
-        ...Store.swissSearches,
-        {
-          label: name,
-          prestadorId: '',
-          prestacionId: prestId,
-          centros: $('smManualCentros').value.trim(),
-        },
-      ];
-      $('smManualName').value = '';
-      renderSmSearches();
-      $('smStatus').textContent = '✓ Búsqueda manual guardada.';
-    });
-
-    $('btnClearAll').addEventListener('click', () => {
-      if (!confirm('¿Seguro que querés borrar todas las credenciales y configuraciones de este navegador?')) return;
-      Store.clearAll();
-      schedulePolling(false);
-      loadValuesIntoForm();
-      $('cemicStatus').textContent = '';
-      $('smStatus').textContent = '';
-      $('proxyStatus').textContent = '';
-    });
-  }
-
-  function registerSW() {
-    if ('serviceWorker' in navigator && window.isSecureContext) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
-    }
-  }
-
-  document.addEventListener('DOMContentLoaded', () => {
-    loadValuesIntoForm();
-    bindEvents();
-    registerSW();
-    if (Store.monitoring) schedulePolling(false);
-    else updateAutoUi();
-  });
-})();
+      for (const [k, v] of params ||
