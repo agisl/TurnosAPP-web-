@@ -133,7 +133,6 @@
     return err;
   }
 
-
   // ==================== Almacenamiento (localStorage) ====================
 
   const PREFIX = 'turnosbot_';
@@ -336,15 +335,20 @@
       return [headerValue];
     }
 
-    cookieNamesFromHeader(headerValue) {
-      const names = [];
+    cookieMetaFromHeader(headerValue) {
+      const out = [];
       for (const raw of this.parseHeaderList(headerValue)) {
         if (!raw) continue;
-        const pair = String(raw).split(';')[0].trim();
+        const parts = String(raw).split(';').map((x) => x.trim()).filter(Boolean);
+        const pair = parts.shift() || '';
         const eq = pair.indexOf('=');
-        if (eq > 0) names.push(pair.slice(0, eq).trim());
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const val = pair.slice(eq + 1).trim();
+        const attrs = parts.filter((a) => !/^expires=/i.test(a)).join(';');
+        out.push(`${name}=${shortTag(val)}${attrs ? `[${attrs}]` : ''}`);
       }
-      return names;
+      return out.join(',');
     }
 
     saveFromProxyHeader(targetUrl, headerValue) {
@@ -434,7 +438,6 @@
     }
   }
 
-
   // ==================== Cliente CEMIC ====================
 
   class CemicClient {
@@ -443,7 +446,6 @@
       this.pass = pass;
       this.base = 'https://portaldeautogestion.cemic.edu.ar';
       this.urlHome = `${this.base}/AGP/pages/home.faces`;
-      this.trace = [];
       this.urlWiz = `${this.base}/AGP/pages/turnosonline/nuevoturno.faces`;
       this.urlProx = `${this.base}/AGP/pages/turnosonline/proximosturnos.faces`;
       this.renderTipo = 'formPrincipal popupPrestacionSinTurno formPrincipal:mensajePracticaSinTurno';
@@ -453,24 +455,37 @@
       this.loggedInAt = 0;
       this.homeHtml = null;
       this.homeUrl = '';
+      this.trace = [];
+      this.loginSnippet = '';
     }
-    
+
     pushTrace(line) {
       this.trace.push(line);
       if (this.trace.length > 14) this.trace.shift();
     }
+
     traceText() {
       return this.trace.length ? this.trace.join('\n') : '(sin traza)';
     }
+
     shortPath(url) {
       try {
         const u = new URL(url);
-        return u.pathname + (u.search ? u.search.slice(0, 30) : '');
+        const p = u.pathname.replace(/;jsessionid=[^/?]+/i, ';jsessionid=***');
+        return p + (u.search ? u.search.slice(0, 30) : '');
       } catch {
-        return String(url || '');
+        return String(url || '').replace(/;jsessionid=[^/?]+/i, ';jsessionid=***');
       }
     }
-        
+
+    sanitize(s, max = 450) {
+      let out = String(s || '').replace(/\s+/g, ' ').trim();
+      if (this.user && this.user.length >= 3) out = out.split(this.user).join('***USER***');
+      if (this.pass && this.pass.length >= 3) out = out.split(this.pass).join('***PASS***');
+      out = out.replace(/jsessionid=[A-Za-z0-9._-]+/gi, 'jsessionid=***');
+      return out.slice(0, max);
+    }
+
     async request(url, method, formParams = null, extraHeaders = {}) {
       let currentUrl = url;
       let currentMethod = method;
@@ -485,6 +500,7 @@
         if (currentBody !== undefined) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
         }
+        const sentCookie = Boolean(cookieHdr);
         const sidBefore = this.jar.sidTag();
         const resp = await proxiedFetch(currentUrl, {
           method: currentMethod,
@@ -493,18 +509,19 @@
           timeoutMs: 60000,
         });
         const rawSetCookie = resp.headers.get('X-Proxy-Set-Cookie');
-        const setNames = this.jar.cookieNamesFromHeader(rawSetCookie);
+        const setMeta = this.jar.cookieMetaFromHeader(rawSetCookie);
         this.jar.saveFromProxyHeader(currentUrl, rawSetCookie);
         const sidAfter = this.jar.sidTag();
         const sidInfo = sidAfter !== sidBefore ? `sid:${sidBefore}->${sidAfter}` : `sid:${sidAfter}`;
-        const setInfo = setNames.length ? ` set:${setNames.join(',')}` : '';
+        const ckInfo = sentCookie ? 'ck:1' : 'ck:0';
+        const setInfo = setMeta ? ` set:${setMeta}` : '';
 
         const proxyStatus = parseInt(resp.headers.get('X-Proxy-Status') || String(resp.status), 10);
         const location = resp.headers.get('X-Proxy-Location');
         if ([301, 302, 303, 307, 308].includes(proxyStatus) && location) {
           const nextUrl = new URL(location, currentUrl).toString();
           this.pushTrace(
-            `${currentMethod} ${this.shortPath(currentUrl)} -> ${proxyStatus} ${this.shortPath(nextUrl)} (${sidInfo}${setInfo})`
+            `${currentMethod} ${this.shortPath(currentUrl)} -> ${proxyStatus} ${this.shortPath(nextUrl)} (${ckInfo} ${sidInfo}${setInfo})`
           );
           currentUrl = nextUrl;
           currentMethod = 'GET';
@@ -515,8 +532,8 @@
         const xmlRedir = text.includes('<partial-response') ? this.extractRedirect(text) : null;
         this.pushTrace(
           `${currentMethod} ${this.shortPath(currentUrl)} -> ${proxyStatus}` +
-            (xmlRedir ? ` xml-redir:${xmlRedir}` : ` len:${text.length}`) +
-            ` (${sidInfo}${setInfo})`
+            (xmlRedir ? ` xml-redir:${this.sanitize(xmlRedir, 120)}` : ` len:${text.length}`) +
+            ` (${ckInfo} ${sidInfo}${setInfo})`
         );
         if (proxyStatus >= 400) {
           const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -953,6 +970,7 @@
       this.homeUrl = '';
       this.lastUrl = '';
       this.trace = [];
+      this.loginSnippet = '';
       this.jar.clear();
 
       const html = await this.get(`${this.base}/AGP/`);
@@ -998,6 +1016,7 @@
       d.set('javax.faces.ViewState', vs);
 
       const loginResp = await this.post(postUrl, Array.from(d.entries()), loginPageUrl);
+      this.loginSnippet = this.sanitize(loginResp, 650);
       const redir = this.extractRedirect(loginResp);
 
       if (redir) {
@@ -1081,18 +1100,27 @@
         return await this.get(this.urlProx);
       }
 
+      const homeForms = Array.from(homeDoc.querySelectorAll('form')).map((f) => {
+        const hasVs = Boolean(f.querySelector('input[name="javax.faces.ViewState"]'));
+        return `${f.id || '(sin-id)'}${hasVs ? ':vs' : ''}`;
+      });
       this.pushTrace(
-        `home: TURNOS tag=${actTurnos.tag} id=${actTurnos.source || '-'} ajax=${actTurnos.isAjax}` +
-          (actTurnos.href ? ` href=${this.shortPath(actTurnos.href)}` : '')
+        `home: TURNOS tag=${actTurnos.tag} id=${actTurnos.source || '-'} ajax=${actTurnos.isAjax} ` +
+          `form=${actTurnos.form ? (actTurnos.formId || 'yes') : 'NULL'} ` +
+          `href="${actTurnos.href || ''}" onclick="${actTurnos.onclickSample}" ` +
+          `forms=[${homeForms.join(',')}]`
       );
 
       if (actTurnos.href && /proximosturnos\.faces/i.test(actTurnos.href)) {
         return await this.get(new URL(actTurnos.href, hUrl).toString());
       }
 
+      let fallbackReason = !actTurnos.form ? 'no-form' : 'post-sin-destino';
       if (actTurnos.form) {
         const vsForm = this.vsHtml(hHtml, actTurnos.form) || this.vsHtml(hHtml);
-        if (vsForm) {
+        if (!vsForm) {
+          fallbackReason = 'no-vs';
+        } else {
           const actionAttr = actTurnos.form.getAttribute('action') || '';
           const postUrl = actionAttr ? new URL(actionAttr, hUrl).toString() : hUrl;
           const fields = this.formFields(homeDoc, actTurnos.form);
@@ -1139,11 +1167,13 @@
               }
               return hResp;
             }
+          } else {
+            fallbackReason = 'session-expired-post';
           }
         }
       }
 
-      this.pushTrace('home: fallback -> GET directo proximosturnos.faces');
+      this.pushTrace(`home: fallback (${fallbackReason}) -> GET directo proximosturnos.faces`);
       return await this.get(this.urlProx);
     }
 
@@ -1204,14 +1234,19 @@
         const useAjax = actNuevo ? actNuevo.isAjax : true;
         const execVal = actNuevo?.execute || '@all';
         const rendVal = actNuevo?.render || '';
+        const vsCount = doc0.querySelectorAll('input[name="javax.faces.ViewState"]').length;
+        const fieldKeys = Array.from(fields.entries()).map(([k, v]) =>
+          k === 'javax.faces.ViewState' ? `ViewState(len=${String(v).length})` : `${k}(len=${String(v).length})`
+        );
         btnInfo =
           `page="${(doc0.title || '').trim()}" prox=${this.shortPath(proxUrl)} ` +
           `btn: found=${Boolean(actNuevo)} tag=${actNuevo?.tag || '?'} id=${btnNuevo} ` +
           `ajax=${useAjax} form=${formId} action=${this.shortPath(postUrl)}` +
           (enctype ? ` enc=${enctype}` : '') +
           ` exec=${execVal}${rendVal ? ` rend=${rendVal}` : ''} ` +
-          `vsLen=${vs0.length} vsTag=${vs0 === 'stateless' ? 'stateless' : shortTag(vs0)} fields=${fields.size} ` +
-          `onclick="${actNuevo?.onclickSample || ''}"`;
+          `vsCount=${vsCount} vsLen=${vs0.length} vsTag=${vs0 === 'stateless' ? 'stateless' : shortTag(vs0)} ` +
+          `fields=[${fieldKeys.join(', ')}] onclick="${actNuevo?.onclickSample || ''}"\n` +
+          `loginResp: ${this.loginSnippet || '(vacío)'}`;
 
         let pResp;
         if (useAjax) {
@@ -1231,7 +1266,11 @@
           });
         }
 
-        this.assertSession(pResp, `POST Solicitar Turno (${btnNuevo})`, btnInfo);
+        this.assertSession(
+          pResp,
+          `POST Solicitar Turno (${btnNuevo})`,
+          `${btnInfo}\npResp: ${this.sanitize(pResp, 400)}`
+        );
         redir = this.extractRedirect(pResp);
         if (redir) {
           html = await this.get(new URL(redir, postUrl).toString());
