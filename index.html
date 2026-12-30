@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="es-AR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1d4ed8" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Turnos Bot" />
+  <title>Turnos Bot</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-top">
+      <div class="brand">
+        <img src="./icon.svg" alt="" class="brand-icon" />
+        <div>
+          <h1>Turnos Bot</h1>
+          <p class="subtitle">CEMIC · Swiss Medical</p>
+        </div>
+      </div>
+      <span id="autoBadge" class="badge badge-muted">En pausa</span>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Secciones">
+      <button class="tab active" role="tab" aria-selected="true" data-tab="home">Inicio</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="cemic">CEMIC</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="swiss">Swiss Medical</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- ==================== INICIO ==================== -->
+    <section id="tab-home" class="tab-panel active" role="tabpanel">
+      <div id="proxyWarning" class="callout callout-warn" hidden>
+        <strong>Falta configurar el proxy:</strong> los navegadores bloquean las conexiones directas a CEMIC y Swiss Medical (CORS/cookies). Cargá la URL de tu Cloudflare Worker abajo (ver <code>README.md</code>).
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>Búsqueda y alertas</h2>
+        </div>
+
+        <label class="switch-row">
+          <span>
+            <strong>Buscar automáticamente</strong>
+            <small>Solo corre mientras esta pestaña está abierta</small>
+          </span>
+          <input type="checkbox" id="homeMonitoring" class="switch" />
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Intervalo (min)</span>
+            <select id="homeInterval">
+              <option value="5">Cada 5 min</option>
+              <option value="10">Cada 10 min</option>
+              <option value="15">Cada 15 min</option>
+              <option value="30">Cada 30 min</option>
+              <option value="60">Cada 60 min</option>
+            </select>
+          </label>
+          <div class="field next-check-box">
+            <span>Próximo chequeo</span>
+            <strong id="nextCheckText">—</strong>
+          </div>
+        </div>
+
+        <label class="switch-row compact">
+          <span>
+            <span>Mantener pantalla encendida</span>
+            <small id="wakeLockNote">Útil si dejás el celular vigilando en un cargador</small>
+          </span>
+          <input type="checkbox" id="homeWakeLock" class="switch" />
+        </label>
+
+        <label class="switch-row compact">
+          <span>Sonido al encontrar turnos nuevos</span>
+          <input type="checkbox" id="homeSound" class="switch" />
+        </label>
+
+        <div class="btn-stack">
+          <button id="btnRunNow" class="btn btn-primary">Buscar ahora</button>
+          <button id="btnNotifPerm" class="btn btn-outline">Permitir notificaciones</button>
+          <button id="btnResetSeen" class="btn btn-outline">Reiniciar turnos ya avisados</button>
+        </div>
+
+        <p id="notifStatus" class="hint"></p>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>Última búsqueda</h2>
+          <span id="slotsCountBadge" class="badge badge-muted">0</span>
+        </div>
+        <pre id="homeLog" class="log-box">Todavía no se hizo ninguna búsqueda.</pre>
+        <div id="slotsList" class="slots-list"></div>
+      </article>
+
+      <article class="card">
+        <button id="btnToggleProxy" class="disclosure-btn" type="button" aria-expanded="false">
+          <span>Conexión (Proxy Cloudflare Worker)</span>
+          <span id="proxyChevron">▾</span>
+        </button>
+        <div id="proxySection" class="disclosure-body" hidden>
+          <p class="hint">
+            La URL y la clave se guardan solo en este navegador (<code>localStorage</code>). Nunca las pongas fijas en un repo público.
+          </p>
+          <label class="field">
+            <span>URL del Worker</span>
+            <input id="proxyUrl" type="url" placeholder="https://turnos-proxy.tu-usuario.workers.dev" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Clave del Proxy (X-Proxy-Key, opcional)</span>
+            <div class="secret-wrap">
+              <input id="proxyKey" type="password" placeholder="La misma PROXY_KEY que cargaste en Cloudflare" autocomplete="off" />
+              <button type="button" class="eye-btn" data-toggle-secret="proxyKey" aria-label="Mostrar u ocultar">👁</button>
+            </div>
+          </label>
+          <button id="btnTestProxy" class="btn btn-outline" type="button">Probar proxy</button>
+          <p id="proxyStatus" class="status-text"></p>
+        </div>
+      </article>
+
+      <div class="callout callout-info">
+        <strong>Sobre el segundo plano en web:</strong> Chrome suspende pestañas y PWA cuando bloqueás el celular. Esta web revisa al instante o periódicamente mientras esté abierta. Si necesitás alertas con la pantalla apagada, en el <code>README.md</code> tenés cómo sumar un chequeo en GitHub Actions + Telegram.
+      </div>
+    </section>
+
+    <!-- ==================== CEMIC ==================== -->
+    <section id="tab-cemic" class="tab-panel" role="tabpanel">
+      <article class="card">
+        <label class="switch-row">
+          <strong>Buscar en CEMIC</strong>
+          <input type="checkbox" id="cemicEnabled" class="switch" />
+        </label>
+
+        <label class="field">
+          <span>Usuario</span>
+          <input id="cemicUser" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" />
+        </label>
+
+        <label class="field">
+          <span>Contraseña</span>
+          <div class="secret-wrap">
+            <input id="cemicPass" type="password" autocomplete="current-password" />
+            <button type="button" class="eye-btn" data-toggle-secret="cemicPass" aria-label="Mostrar u ocultar">👁</button>
+          </div>
+        </label>
+
+        <button id="btnCemicConnect" class="btn btn-primary" type="button">
+          Conectar y cargar profesionales
+        </button>
+
+        <p id="cemicStatus" class="status-text"></p>
+        <p id="cemicSelectedText" class="hint">Seguidos: ninguno</p>
+
+        <div id="cemicFilterWrap" hidden>
+          <label class="field">
+            <span>Filtrar lista</span>
+            <input id="cemicFilter" type="search" placeholder="Escribí apellido o especialidad..." autocomplete="off" />
+          </label>
+          <div id="cemicDoctorsList" class="check-list"></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ==================== SWISS MEDICAL ==================== -->
+    <section id="tab-swiss" class="tab-panel" role="tabpanel">
+      <article class="card">
+        <label class="switch-row">
+          <strong>Buscar en Swiss Medical</strong>
+          <input type="checkbox" id="smEnabled" class="switch" />
+        </label>
+
+        <label class="field">
+          <span>Documento</span>
+          <input id="smDoc" type="text" inputmode="numeric" autocomplete="username" />
+        </label>
+
+        <label class="field">
+          <span>Contraseña</span>
+          <div class="secret-wrap">
+            <input id="smPass" type="password" autocomplete="current-password" />
+            <button type="button" class="eye-btn" data-toggle-secret="smPass" aria-label="Mostrar u ocultar">👁</button>
+          </div>
+        </label>
+
+        <button id="btnSmConnect" class="btn btn-primary" type="button">Conectar</button>
+        <p id="smStatus" class="status-text"></p>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>Agregar búsqueda por médico</h2>
+        </div>
+
+        <label class="field">
+          <span>Nombre o apellido del médico/prestador</span>
+          <input id="smQuery" type="text" placeholder="Ej. Pérez" autocomplete="off" />
+        </label>
+        <button id="btnSmSearch" class="btn btn-outline" type="button" disabled>Buscar</button>
+
+        <div id="smPicker" class="picker-area"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>Búsquedas guardadas</h2>
+          <span id="smSearchesCount" class="badge badge-muted">0</span>
+        </div>
+        <div id="smSearchesList" class="saved-list"></div>
+      </article>
+
+      <article class="card">
+        <button id="btnSmAdvanced" class="btn btn-outline" type="button">Mostrar avanzado</button>
+        <div id="smAdvancedBox" class="disclosure-body" hidden>
+          <p class="hint">Datos del afiliado (vacío = automático):</p>
+          <div class="grid-2">
+            <label class="field">
+              <span>Tipo de doc</span>
+              <input id="smTipoDoc" type="text" placeholder="DU" />
+            </label>
+            <label class="field">
+              <span>Días a mirar (1-31)</span>
+              <input id="smDays" type="number" min="1" max="31" inputmode="numeric" />
+            </label>
+          </div>
+          <label class="field">
+            <span>Contrato de afiliado</span>
+            <input id="smContrato" type="text" autocomplete="off" />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>Integrante (inte)</span>
+              <input id="smInte" type="text" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Plan (ej. SMG20)</span>
+              <input id="smPlan" type="text" autocomplete="off" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Modalidad</span>
+              <input id="smModalidad" type="text" placeholder="3" />
+            </label>
+            <label class="field">
+              <span>API Key pública</span>
+              <input id="smApiKey" type="text" autocomplete="off" />
+            </label>
+          </div>
+
+          <hr class="sep" />
+          <p class="hint">Búsqueda manual por IDs (sin médico):</p>
+          <label class="field">
+            <span>Nombre para reconocerla</span>
+            <input id="smManualName" type="text" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>ID prestación</span>
+            <input id="smManualPrest" type="text" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>IDs de centros (coma)</span>
+            <input id="smManualCentros" type="text" placeholder="ej. 12,34" autocomplete="off" />
+          </label>
+          <button id="btnSmAddManual" class="btn btn-outline" type="button" disabled>Agregar búsqueda manual</button>
+
+          <hr class="sep" />
+          <button id="btnClearAll" class="btn btn-danger-outline" type="button">Borrar todos los datos guardados</button>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
