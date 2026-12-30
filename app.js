@@ -491,6 +491,7 @@
       if (!form) return m;
       const skipTypes = new Set(['submit', 'button', 'image', 'file', 'reset']);
       for (const el of form.querySelectorAll('input[name], select[name], textarea[name]')) {
+        if (el.hasAttribute('disabled')) continue;
         const name = el.getAttribute('name');
         const tag = el.tagName.toLowerCase();
         if (tag === 'select') {
@@ -576,38 +577,65 @@
       }
     }
 
+    wizardReady(doc) {
+      if (!doc.querySelector('form#formPrincipal')) return false;
+      const hasSiguiente = Array.from(doc.querySelectorAll('button')).some((b) =>
+        (b.textContent || '').toLowerCase().includes('siguiente')
+      );
+      if (!hasSiguiente) return false;
+      return Array.from(doc.querySelectorAll('form#formPrincipal select')).some(
+        (s) =>
+          !s.hasAttribute('disabled') &&
+          Array.from(s.querySelectorAll('option')).some((o) => (o.getAttribute('value') || '').trim() !== '')
+      );
+    }
+
     async openWizard() {
-      let html = await this.get(this.urlWiz);
-      let doc = parseHtml(html);
-      const ready =
-        doc.querySelector('form#formPrincipal') !== null &&
-        Array.from(doc.querySelectorAll('button')).some((b) =>
-          (b.textContent || '').toLowerCase().includes('siguiente')
+      const r0 = await this.get(this.urlProx);
+      const doc0 = parseHtml(r0);
+      const vs0 = this.vsHtml(r0);
+      if (!vs0) throw new Error('No pude leer proximosturnos.faces (sin ViewState).');
+
+      let btnNuevo = this.findButton(doc0, 'nuevo', '');
+      if (!btnNuevo) {
+        const linkNuevo = Array.from(doc0.querySelectorAll('a')).find(
+          (a) => (a.textContent || '').toLowerCase().includes('nuevo') && a.id
         );
-      if (!ready) {
-        const r0 = await this.get(this.urlProx);
-        const vs0 = this.vsHtml(r0);
-        if (vs0) {
-          const btnNuevo = this.findButton(parseHtml(r0), 'nuevo', 'formPrincipal:j_idt56');
-          const d0 = [
-            ['javax.faces.partial.ajax', 'true'],
-            ['javax.faces.source', btnNuevo],
-            ['javax.faces.partial.execute', '@all'],
-            [btnNuevo, btnNuevo],
-            ['formPrincipal', 'formPrincipal'],
-            ['formPrincipal:j_idt58_scrollState', '0,0'],
-            ['formPrincipal:tablaTurnosAnteriores_scrollState', '0,0'],
-            ['javax.faces.ViewState', vs0],
-          ];
-          await this.post(this.urlProx, d0);
-          html = await this.get(this.urlWiz);
-          doc = parseHtml(html);
-        }
+        btnNuevo = linkNuevo ? linkNuevo.id : 'formPrincipal:j_idt56';
       }
+
+      const fields = this.formFields(doc0);
+      fields.set('javax.faces.partial.ajax', 'true');
+      fields.set('javax.faces.source', btnNuevo);
+      fields.set('javax.faces.partial.execute', '@all');
+      fields.set(btnNuevo, btnNuevo);
+      fields.set('formPrincipal', 'formPrincipal');
+      fields.set('javax.faces.ViewState', vs0);
+
+      const pResp = await this.post(this.urlProx, Array.from(fields.entries()));
+      const rm = pResp.match(/<redirect url="([^"]+)"/);
+      let html;
+      if (rm && rm[1]) {
+        const u = decodeXmlEntities(rm[1]);
+        html = await this.get(u.startsWith('http') ? u : this.base + u);
+      } else {
+        html = await this.get(this.urlWiz);
+      }
+
+      const doc = parseHtml(html);
       const vs = this.vsHtml(html);
       if (!vs) throw new Error('No pude abrir el asistente de turnos (sin ViewState).');
+      if (!this.wizardReady(doc)) {
+        throw new Error(
+          `El asistente cargó vacío (botón usado: ${btnNuevo}; ` +
+            `redirect: ${Boolean(rm)}; ` +
+            `fatal: ${doc.querySelector('.ui-messages-fatal') !== null}). ` +
+            `Selects: ${this.selectsDiag(doc)}`
+        );
+      }
       return { vs, doc };
     }
+
 
     async toDoctors() {
       const w = await this.openWizard();
