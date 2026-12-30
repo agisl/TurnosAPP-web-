@@ -49,6 +49,11 @@
     return String(h);
   }
 
+  function shortTag(val) {
+    if (!val) return 'none';
+    return '#' + (Number(hashCode(String(val))) >>> 0).toString(16).padStart(4, '0').slice(-4);
+  }
+
   function makeUuid() {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
       return crypto.randomUUID();
@@ -75,16 +80,35 @@
   function parsePrimeFacesAb(onclick) {
     if (!onclick || !onclick.includes('PrimeFaces.ab')) return null;
     const pick = (key) => {
-      const m = onclick.match(new RegExp(`\\b${key}\\s*:\\s*['"]([^'"]+)['"]`));
+      const m = onclick.match(new RegExp(`(?:^|[{,\\s])${key}\\s*:\\s*['"]([^'"]+)['"]`));
       return m ? m[1] : '';
     };
     const s = pick('s');
-    return s ? { source: s, formId: pick('f'), execute: pick('p'), render: pick('u') } : null;
+    if (!s) return null;
+    const params = {};
+    const paMatch = onclick.match(/(?:^|[{,\s])pa\s*:\s*\[([\s\S]*?)\]/);
+    if (paMatch) {
+      const itemRe = /\{\s*name\s*:\s*['"]([^'"]+)['"]\s*,\s*value\s*:\s*['"]([^'"]*)['"]\s*\}/g;
+      let m;
+      while ((m = itemRe.exec(paMatch[1])) !== null) {
+        params[m[1]] = m[2];
+      }
+    }
+    return {
+      source: s,
+      formId: pick('f'),
+      execute: pick('p'),
+      render: pick('u'),
+      event: pick('e'),
+      params,
+    };
   }
 
   function parseJsfCljs(onclick) {
-    if (!onclick || !onclick.includes('jsfcljs')) return null;
-    const formMatch = onclick.match(/getElementById\(\s*['"]([^'"]+)['"]\s*\)/);
+    if (!onclick || (!onclick.includes('jsfcljs') && !onclick.includes('addSubmitParam'))) return null;
+    const formMatch = onclick.match(
+      /getElementById\(\s*['"]([^'"]+)['"]\s*\)|addSubmitParam\(\s*['"]([^'"]+)['"]/
+    );
     const paramsMatch = onclick.match(/\{([^}]+)\}/);
     const params = {};
     if (paramsMatch) {
@@ -94,7 +118,13 @@
         params[m[1]] = m[2];
       }
     }
-    return { formId: formMatch ? formMatch[1] : '', params };
+    return { formId: formMatch ? (formMatch[1] || formMatch[2] || '') : '', params };
+  }
+
+  function parseNavHref(onclick) {
+    if (!onclick) return '';
+    const m = onclick.match(/(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i);
+    return m ? m[1] : '';
   }
 
   function sessionExpiredError(msg = 'Sesión vencida en CEMIC.') {
@@ -102,6 +132,7 @@
     err.sessionExpired = true;
     return err;
   }
+
 
   // ==================== Almacenamiento (localStorage) ====================
 
@@ -281,7 +312,7 @@
 
   class CookieJar {
     constructor() {
-      this.cookies = []; // { host, domainOnly, path, name, value, seq }
+      this.cookies = [];
       this.seq = 0;
     }
 
@@ -296,15 +327,29 @@
       return withLead.length > 1 ? withLead.replace(/\/+$/, '') : '/';
     }
 
-    saveFromProxyHeader(targetUrl, headerValue) {
-      if (!headerValue) return;
-      let list = [];
+    parseHeaderList(headerValue) {
+      if (!headerValue) return [];
       try {
         const parsed = JSON.parse(headerValue);
-        if (Array.isArray(parsed)) list = parsed;
-      } catch {
-        list = [headerValue];
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+      return [headerValue];
+    }
+
+    cookieNamesFromHeader(headerValue) {
+      const names = [];
+      for (const raw of this.parseHeaderList(headerValue)) {
+        if (!raw) continue;
+        const pair = String(raw).split(';')[0].trim();
+        const eq = pair.indexOf('=');
+        if (eq > 0) names.push(pair.slice(0, eq).trim());
       }
+      return names;
+    }
+
+    saveFromProxyHeader(targetUrl, headerValue) {
+      const list = this.parseHeaderList(headerValue);
+      if (list.length === 0) return;
       const u = new URL(targetUrl);
       const defaultPath = this.normalizePath(
         u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1) || '/'
@@ -346,13 +391,17 @@
         }
 
         const isJsession = name.toLowerCase() === 'jsessionid';
-        this.cookies = this.cookies.filter((c) => {
-          if (isJsession && c.name.toLowerCase() === 'jsessionid' && c.host === host) {
-            return false;
-          }
-          return !(c.name === name && c.path === path && c.host === host);
-        });
-        if (!expired) {
+        if (expired) {
+          this.cookies = this.cookies.filter(
+            (c) => !(c.name === name && c.path === path && c.host === host)
+          );
+        } else {
+          this.cookies = this.cookies.filter((c) => {
+            if (isJsession && c.name.toLowerCase() === 'jsessionid' && c.host === host) {
+              return false;
+            }
+            return !(c.name === name && c.path === path && c.host === host);
+          });
           this.cookies.push({ host, domainOnly, path, name, value, seq: ++this.seq });
         }
       }
@@ -374,11 +423,17 @@
       return matched.map((c) => `${c.name}=${c.value}`).join('; ');
     }
 
+    sidTag() {
+      const c = this.cookies.find((x) => x.name.toLowerCase() === 'jsessionid');
+      return c ? shortTag(c.value) : 'none';
+    }
+
     summary() {
       if (this.cookies.length === 0) return 'ninguna';
       return this.cookies.map((c) => `${c.name}@${c.path}`).join(', ');
     }
   }
+
 
   // ==================== Cliente CEMIC ====================
 
@@ -388,6 +443,7 @@
       this.pass = pass;
       this.base = 'https://portaldeautogestion.cemic.edu.ar';
       this.urlHome = `${this.base}/AGP/pages/home.faces`;
+      this.trace = [];
       this.urlWiz = `${this.base}/AGP/pages/turnosonline/nuevoturno.faces`;
       this.urlProx = `${this.base}/AGP/pages/turnosonline/proximosturnos.faces`;
       this.renderTipo = 'formPrincipal popupPrestacionSinTurno formPrincipal:mensajePracticaSinTurno';
@@ -398,7 +454,23 @@
       this.homeHtml = null;
       this.homeUrl = '';
     }
-
+    
+    pushTrace(line) {
+      this.trace.push(line);
+      if (this.trace.length > 14) this.trace.shift();
+    }
+    traceText() {
+      return this.trace.length ? this.trace.join('\n') : '(sin traza)';
+    }
+    shortPath(url) {
+      try {
+        const u = new URL(url);
+        return u.pathname + (u.search ? u.search.slice(0, 30) : '');
+      } catch {
+        return String(url || '');
+      }
+    }
+        
     async request(url, method, formParams = null, extraHeaders = {}) {
       let currentUrl = url;
       let currentMethod = method;
@@ -413,23 +485,39 @@
         if (currentBody !== undefined) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
         }
+        const sidBefore = this.jar.sidTag();
         const resp = await proxiedFetch(currentUrl, {
           method: currentMethod,
           headers,
           body: currentBody,
           timeoutMs: 60000,
         });
-        this.jar.saveFromProxyHeader(currentUrl, resp.headers.get('X-Proxy-Set-Cookie'));
+        const rawSetCookie = resp.headers.get('X-Proxy-Set-Cookie');
+        const setNames = this.jar.cookieNamesFromHeader(rawSetCookie);
+        this.jar.saveFromProxyHeader(currentUrl, rawSetCookie);
+        const sidAfter = this.jar.sidTag();
+        const sidInfo = sidAfter !== sidBefore ? `sid:${sidBefore}->${sidAfter}` : `sid:${sidAfter}`;
+        const setInfo = setNames.length ? ` set:${setNames.join(',')}` : '';
 
         const proxyStatus = parseInt(resp.headers.get('X-Proxy-Status') || String(resp.status), 10);
         const location = resp.headers.get('X-Proxy-Location');
         if ([301, 302, 303, 307, 308].includes(proxyStatus) && location) {
-          currentUrl = new URL(location, currentUrl).toString();
+          const nextUrl = new URL(location, currentUrl).toString();
+          this.pushTrace(
+            `${currentMethod} ${this.shortPath(currentUrl)} -> ${proxyStatus} ${this.shortPath(nextUrl)} (${sidInfo}${setInfo})`
+          );
+          currentUrl = nextUrl;
           currentMethod = 'GET';
           currentBody = undefined;
           continue;
         }
         const text = await resp.text();
+        const xmlRedir = text.includes('<partial-response') ? this.extractRedirect(text) : null;
+        this.pushTrace(
+          `${currentMethod} ${this.shortPath(currentUrl)} -> ${proxyStatus}` +
+            (xmlRedir ? ` xml-redir:${xmlRedir}` : ` len:${text.length}`) +
+            ` (${sidInfo}${setInfo})`
+        );
         if (proxyStatus >= 400) {
           const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
           throw new Error(`CEMIC respondió HTTP ${proxyStatus}${snippet ? `: ${snippet}` : ''}`);
@@ -508,18 +596,21 @@
       return Boolean(this.detectSessionExpiry(raw));
     }
 
-    assertSession(raw, stepName = '') {
+    assertSession(raw, stepName = '', extra = '') {
       const reason = this.detectSessionExpiry(raw);
       if (reason) {
         const where = stepName ? ` en [${stepName}]` : '';
+        const detail = extra ? `\n${extra}` : '';
         throw sessionExpiredError(
-          `La sesión de CEMIC venció${where}: ${reason} (cookies: ${this.jar.summary()}).`
+          `La sesión de CEMIC venció${where}: ${reason} (cookies: ${this.jar.summary()}).` +
+            `${detail}\nTraza:\n${this.traceText()}`
         );
       }
       const err = this.extractError(raw);
       if (err) {
         const where = stepName ? ` en [${stepName}]` : '';
-        throw new Error(`Error del portal CEMIC${where}: ${err}`);
+        const detail = extra ? `\n${extra}` : '';
+        throw new Error(`Error del portal CEMIC${where}: ${err}${detail}\nTraza:\n${this.traceText()}`);
       }
     }
 
@@ -604,7 +695,11 @@
         const st = cur.getAttribute('style') || '';
         if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(st)) return true;
         const cls = String(cur.getAttribute('class') || '');
-        if (/\b(mobile|only-mobile|hidden-desktop|d-lg-none|d-md-none|ui-helper-hidden)\b/i.test(cls)) {
+        const id = String(cur.id || '');
+        if (
+          /\b(mobile|only-mobile|mobile-only|solo-mobile|hidden-desktop|hidden-md|hidden-lg|visible-xs|visible-sm|d-sm-none|d-md-none|d-lg-none|ui-helper-hidden)\b/i.test(cls) ||
+          /mobile/i.test(id)
+        ) {
           return true;
         }
         cur = cur.parentElement;
@@ -616,7 +711,7 @@
     findAction(doc, regexes, opts = {}) {
       const scope = opts.formEl || (opts.formId ? doc.getElementById(opts.formId) : null) || doc;
       const selector = opts.allowDiv
-        ? 'button, input[type="submit"], a, [role="button"], [onclick*="PrimeFaces.ab"], [onclick*="jsfcljs"]'
+        ? 'button, input[type="submit"], a, [role="button"], [onclick*="PrimeFaces.ab"], [onclick*="jsfcljs"], [onclick*="addSubmitParam"]'
         : 'button, input[type="submit"], a, [role="button"]';
       const nodes = Array.from(scope.querySelectorAll(selector));
       const candidates = [];
@@ -635,14 +730,15 @@
         const href = el.getAttribute('href') || '';
         const ab = parsePrimeFacesAb(onclick);
         const cljs = !ab ? parseJsfCljs(onclick) : null;
+        const navHref = !ab && !cljs ? parseNavHref(onclick) : '';
+        const isNavLink = tag === 'a' && href && !/^#|^javascript:/i.test(href);
         const source =
           ab?.source ||
           (cljs ? Object.keys(cljs.params)[0] || el.getAttribute('name') || el.id || '' : '') ||
           el.getAttribute('name') ||
           el.id ||
           '';
-        const isNavLink = tag === 'a' && href && !/^#|^javascript:/i.test(href);
-        if (!source && !isNavLink) continue;
+        if (!source && !isNavLink && !navHref) continue;
 
         const form =
           (ab?.formId && doc.getElementById(ab.formId)) ||
@@ -653,16 +749,20 @@
         const penalty =
           (this.isHiddenOrMobile(el) ? 10 : 0) +
           (tag === 'div' || tag === 'span' ? 4 : 0) +
-          (ab || cljs || isNavLink || tag === 'button' || tag === 'input' || tag === 'a' ? 0 : 3);
+          (ab || cljs || isNavLink || navHref || tag === 'button' || tag === 'input' || tag === 'a' ? 0 : 3);
 
         candidates.push({
           el,
+          tag,
+          onclickSample: onclick.replace(/\s+/g, ' ').trim().slice(0, 140),
           form,
           formId,
           source,
-          href: isNavLink ? href : '',
+          href: isNavLink ? href : navHref,
           cljsParams: cljs?.params || null,
-          isAjax: Boolean(ab) || !cljs,
+          abParams: ab?.params || null,
+          abEvent: ab?.event || '',
+          isAjax: Boolean(ab),
           execute: ab?.execute || '',
           render: ab?.render || '',
           matchIdx,
@@ -670,6 +770,13 @@
           len: text.length,
         });
       }
+
+      if (candidates.length === 0) return null;
+      candidates.sort(
+        (a, b) => a.matchIdx - b.matchIdx || a.penalty - b.penalty || a.len - b.len
+      );
+      return candidates[0];
+    }
 
       if (candidates.length === 0) return null;
       candidates.sort(
@@ -852,6 +959,7 @@
       this.homeHtml = null;
       this.homeUrl = '';
       this.lastUrl = '';
+      this.trace = [];
       this.jar.clear();
 
       const html = await this.get(`${this.base}/AGP/`);
@@ -954,7 +1062,6 @@
     }
 
     async openProximosTurnos() {
-      // Seguimos el flujo real: home.faces -> clic en TURNOS -> proximosturnos.faces.
       let hHtml = this.homeHtml;
       let hUrl = this.homeUrl || this.urlHome;
       this.homeHtml = null;
@@ -965,6 +1072,7 @@
         hUrl = this.lastUrl || this.urlHome;
       }
       if (this.isSessionExpired(hHtml) || !this.vsHtml(hHtml)) {
+        this.pushTrace('home: sin ViewState o expirada -> GET directo proximosturnos.faces');
         return await this.get(this.urlProx);
       }
 
@@ -975,11 +1083,21 @@
         { allowDiv: true }
       );
 
-      if (actTurnos && actTurnos.href && /proximosturnos\.faces/i.test(actTurnos.href)) {
+      if (!actTurnos) {
+        this.pushTrace('home: no encontré TURNOS -> GET directo proximosturnos.faces');
+        return await this.get(this.urlProx);
+      }
+
+      this.pushTrace(
+        `home: TURNOS tag=${actTurnos.tag} id=${actTurnos.source || '-'} ajax=${actTurnos.isAjax}` +
+          (actTurnos.href ? ` href=${this.shortPath(actTurnos.href)}` : '')
+      );
+
+      if (actTurnos.href && /proximosturnos\.faces/i.test(actTurnos.href)) {
         return await this.get(new URL(actTurnos.href, hUrl).toString());
       }
 
-      if (actTurnos && actTurnos.form) {
+      if (actTurnos.form) {
         const vsForm = this.vsHtml(hHtml, actTurnos.form) || this.vsHtml(hHtml);
         if (vsForm) {
           const actionAttr = actTurnos.form.getAttribute('action') || '';
@@ -987,8 +1105,11 @@
           const fields = this.formFields(homeDoc, actTurnos.form);
           if (actTurnos.cljsParams) {
             for (const [k, v] of Object.entries(actTurnos.cljsParams)) fields.set(k, v);
-          } else if (actTurnos.source) {
-            fields.set(actTurnos.source, actTurnos.source);
+          } else {
+            if (actTurnos.abParams) {
+              for (const [k, v] of Object.entries(actTurnos.abParams)) fields.set(k, v);
+            }
+            if (actTurnos.source && !actTurnos.abEvent) fields.set(actTurnos.source, actTurnos.source);
           }
           if (actTurnos.formId) fields.set(actTurnos.formId, actTurnos.formId);
           fields.set('javax.faces.ViewState', vsForm);
@@ -999,6 +1120,10 @@
             fields.set('javax.faces.source', actTurnos.source);
             fields.set('javax.faces.partial.execute', actTurnos.execute || '@all');
             if (actTurnos.render) fields.set('javax.faces.partial.render', actTurnos.render);
+            if (actTurnos.abEvent) {
+              fields.set('javax.faces.behavior.event', actTurnos.abEvent);
+              fields.set('javax.faces.partial.event', actTurnos.abEvent);
+            }
             hResp = await this.post(postUrl, Array.from(fields.entries()), hUrl);
           } else {
             hResp = await this.request(postUrl, 'POST', Array.from(fields.entries()), {
@@ -1016,17 +1141,20 @@
               !hResp.includes('<partial-response') &&
               (/proximosturnos/i.test(this.lastUrl || '') || /solicitar\s+turno/i.test(hResp))
             ) {
+              if (!actTurnos.isAjax && !/proximosturnos/i.test(this.lastUrl || '')) {
+                this.lastUrl = postUrl;
+              }
               return hResp;
             }
           }
         }
       }
 
+      this.pushTrace('home: fallback -> GET directo proximosturnos.faces');
       return await this.get(this.urlProx);
     }
 
     async openWizard() {
-      // IdleMonitor de CEMIC vence a los 180000 ms (3 min); renovamos antes si pasó > 2.5 min.
       if (this.lastActivity && Date.now() - this.lastActivity > 150000) {
         await this.login();
       }
@@ -1047,58 +1175,92 @@
           [/solicitar\s+turno/, /\bsolicitar\b/, /nuevo\s+turno/, /\bnuevo\b/]
         );
 
-      const vs0 = this.vsHtml(r0, actNuevo?.form || null);
-      if (!vs0) throw new Error(`No pude leer proximosturnos.faces (sin ViewState; URL: ${proxUrl}).`);
-
       const btnNuevo = actNuevo?.source || 'formPrincipal:j_idt57';
       const formId = actNuevo?.formId || 'formPrincipal';
       const actionAttr = actNuevo?.form?.getAttribute('action') || '';
+      const enctype = actNuevo?.form?.getAttribute('enctype') || '';
       const postUrl = actionAttr ? new URL(actionAttr, proxUrl).toString() : this.urlProx;
 
-      const fields = this.formFields(doc0, actNuevo?.form || null);
-      if (actNuevo?.cljsParams) {
-        for (const [k, v] of Object.entries(actNuevo.cljsParams)) fields.set(k, v);
-      } else {
-        fields.set(btnNuevo, btnNuevo);
-      }
-      fields.set(formId, formId);
-      fields.set('javax.faces.ViewState', vs0);
+      const vs0 = this.vsHtml(r0, actNuevo?.form || null);
+      if (!vs0) throw new Error(`No pude leer proximosturnos.faces (sin ViewState; URL: ${proxUrl}).`);
 
-      let pResp;
-      if (!actNuevo || actNuevo.isAjax) {
-        fields.set('javax.faces.partial.ajax', 'true');
-        fields.set('javax.faces.source', btnNuevo);
-        fields.set('javax.faces.partial.execute', actNuevo?.execute || '@all');
-        if (actNuevo?.render) fields.set('javax.faces.partial.render', actNuevo.render);
-        pResp = await this.post(postUrl, Array.from(fields.entries()), proxUrl);
+      let html = '';
+      let redir = null;
+      let btnInfo = '';
+
+      if (actNuevo && actNuevo.href && !actNuevo.isAjax && !actNuevo.cljsParams) {
+        btnInfo =
+          `page="${(doc0.title || '').trim()}" prox=${this.shortPath(proxUrl)} ` +
+          `btn: tag=${actNuevo.tag} id=${btnNuevo} mode=href href=${this.shortPath(actNuevo.href)}`;
+        html = await this.get(new URL(actNuevo.href, proxUrl).toString());
       } else {
-        pResp = await this.request(postUrl, 'POST', Array.from(fields.entries()), {
-          'X-Proxy-Referer': proxUrl,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        });
+        const fields = this.formFields(doc0, actNuevo?.form || null);
+        if (actNuevo?.cljsParams) {
+          for (const [k, v] of Object.entries(actNuevo.cljsParams)) fields.set(k, v);
+        } else {
+          if (actNuevo?.abParams) {
+            for (const [k, v] of Object.entries(actNuevo.abParams)) fields.set(k, v);
+          }
+          if (!actNuevo?.abEvent) {
+            fields.set(btnNuevo, btnNuevo);
+          }
+        }
+        fields.set(formId, formId);
+        fields.set('javax.faces.ViewState', vs0);
+
+        const useAjax = actNuevo ? actNuevo.isAjax : true;
+        const execVal = actNuevo?.execute || '@all';
+        const rendVal = actNuevo?.render || '';
+        btnInfo =
+          `page="${(doc0.title || '').trim()}" prox=${this.shortPath(proxUrl)} ` +
+          `btn: found=${Boolean(actNuevo)} tag=${actNuevo?.tag || '?'} id=${btnNuevo} ` +
+          `ajax=${useAjax} form=${formId} action=${this.shortPath(postUrl)}` +
+          (enctype ? ` enc=${enctype}` : '') +
+          ` exec=${execVal}${rendVal ? ` rend=${rendVal}` : ''} ` +
+          `vsLen=${vs0.length} vsTag=${vs0 === 'stateless' ? 'stateless' : shortTag(vs0)} fields=${fields.size} ` +
+          `onclick="${actNuevo?.onclickSample || ''}"`;
+
+        let pResp;
+        if (useAjax) {
+          fields.set('javax.faces.partial.ajax', 'true');
+          fields.set('javax.faces.source', btnNuevo);
+          fields.set('javax.faces.partial.execute', execVal);
+          if (rendVal) fields.set('javax.faces.partial.render', rendVal);
+          if (actNuevo?.abEvent) {
+            fields.set('javax.faces.behavior.event', actNuevo.abEvent);
+            fields.set('javax.faces.partial.event', actNuevo.abEvent);
+          }
+          pResp = await this.post(postUrl, Array.from(fields.entries()), proxUrl);
+        } else {
+          pResp = await this.request(postUrl, 'POST', Array.from(fields.entries()), {
+            'X-Proxy-Referer': proxUrl,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          });
+        }
+
+        this.assertSession(pResp, `POST Solicitar Turno (${btnNuevo})`, btnInfo);
+        redir = this.extractRedirect(pResp);
+        if (redir) {
+          html = await this.get(new URL(redir, postUrl).toString());
+        } else if (this.wizardReady(parseHtml(pResp))) {
+          html = pResp;
+        } else {
+          html = await this.get(this.urlWiz);
+        }
       }
 
-      this.assertSession(pResp, `POST Solicitar Turno (${btnNuevo})`);
-      const redir = this.extractRedirect(pResp);
-      let html;
-      if (redir) {
-        html = await this.get(new URL(redir, postUrl).toString());
-      } else if (this.wizardReady(parseHtml(pResp))) {
-        html = pResp;
-      } else {
-        html = await this.get(this.urlWiz);
-      }
-
-      this.assertSession(html, 'GET nuevoturno.faces');
+      this.assertSession(html, 'GET nuevoturno.faces', btnInfo);
       const doc = parseHtml(html);
       const vs = this.vsHtml(html);
-      if (!vs) throw new Error('No pude abrir el asistente de turnos (sin ViewState).');
+      if (!vs) {
+        throw new Error(`No pude abrir el asistente de turnos (sin ViewState).\n${btnInfo}\nTraza:\n${this.traceText()}`);
+      }
       if (!this.wizardReady(doc)) {
         throw new Error(
           `El asistente cargó vacío (botón usado: ${btnNuevo}; ` +
             `redirect: ${Boolean(redir)}; ` +
             `fatal: ${doc.querySelector('.ui-messages-fatal') !== null}). ` +
-            `Selects: ${this.selectsDiag(doc)}`
+            `Selects: ${this.selectsDiag(doc)}\n${btnInfo}\nTraza:\n${this.traceText()}`
         );
       }
       return { vs, doc };
