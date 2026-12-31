@@ -92,9 +92,16 @@
       </article>
 
       <article class="card">
-        <div class="card-head">
+        <div class="card-head slots-card-head">
           <h2>Última búsqueda</h2>
-          <span id="slotsCountBadge" class="badge badge-muted">0</span>
+          <div class="slots-controls">
+            <label for="slotsSort">Ordenar</label>
+            <select id="slotsSort">
+              <option value="chronological">Cronológico</option>
+              <option value="doctor">Por médico</option>
+            </select>
+            <span id="slotsCountBadge" class="badge badge-muted">0</span>
+          </div>
         </div>
         <pre id="homeLog" class="log-box">Todavía no se hizo ninguna búsqueda.</pre>
         <div id="slotsList" class="slots-list"></div>
