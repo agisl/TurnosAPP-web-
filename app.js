@@ -181,6 +181,8 @@
     set wakeLock(v) { this.setBool('wake_lock', v); },
     get soundEnabled() { return this.getBool('sound_enabled', true); },
     set soundEnabled(v) { this.setBool('sound_enabled', v); },
+    get slotsSort() { return this.getStr('slots_sort', 'chronological'); },
+    set slotsSort(v) { this.setStr('slots_sort', v === 'doctor' ? 'doctor' : 'chronological'); },
     get lastLog() { return this.getStr('last_log', 'Todavía no se hizo ninguna búsqueda.'); },
     set lastLog(v) { this.setStr('last_log', v); },
     get lastSlots() { return this.getJson('last_slots', []); },
@@ -2227,7 +2229,7 @@
     const list = Store.lastSlots || [];
     const byDoctor = new Map();
     for (const sl of list) {
-      const key = `${sl.source || ''}\u0000${sl.who || ''}`;
+      const key = sl.who || '';
       if (!byDoctor.has(key)) byDoctor.set(key, new Map());
       const byDate = byDoctor.get(key);
       if (!byDate.has(sl.fecha)) byDate.set(sl.fecha, []);
@@ -2240,10 +2242,14 @@
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(0, 3);
       for (const [fecha, slots] of firstThreeDates) {
-        days.push({ fecha, slots });
+        days.push({ fecha, who: slots[0].who || '', slots });
       }
     }
-    days.sort((a, b) => a.fecha.localeCompare(b.fecha));
+    if (Store.slotsSort === 'doctor') {
+      days.sort((a, b) => a.who.localeCompare(b.who, 'es') || a.fecha.localeCompare(b.fecha));
+    } else {
+      days.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.who.localeCompare(b.who, 'es'));
+    }
     $('slotsCountBadge').textContent = `${days.length} grupo${days.length === 1 ? '' : 's'}`;
 
     const box = $('slotsList');
@@ -2257,7 +2263,7 @@
       const top = el(
         'div',
         { className: 'slot-top' },
-        el('span', { textContent: `${fecha} · ${first.source || ''}`.trim() }),
+        el('span', { textContent: fecha }),
         isNew ? el('span', { className: 'badge badge-new', textContent: 'NUEVO' }) : null
       );
       const who = el('div', { className: 'slot-doctor', textContent: first.who || '' });
@@ -2551,6 +2557,7 @@
   function loadValuesIntoForm() {
     $('proxyUrl').value = Store.proxyUrl;
     $('proxyKey').value = Store.proxyKey;
+    $('slotsSort').value = Store.slotsSort;
     $('homeMonitoring').checked = Store.monitoring;
     $('homeInterval').value = String(Store.intervalMin);
     $('homeWakeLock').checked = Store.wakeLock;
@@ -2625,6 +2632,10 @@
     });
     $('homeSound').addEventListener('change', (e) => {
       Store.soundEnabled = e.target.checked;
+    });
+    $('slotsSort').addEventListener('change', (e) => {
+      Store.slotsSort = e.target.value;
+      renderSlots();
     });
     $('btnRunNow').addEventListener('click', triggerManualCheck);
     $('btnNotifPerm').addEventListener('click', async () => {
