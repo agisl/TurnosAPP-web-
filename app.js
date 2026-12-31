@@ -14,7 +14,7 @@
 
   function slotLine(slot) {
     const extra = [slot.who, slot.sede].filter((v) => v && v.trim()).join(' · ');
-    return `${slot.fecha} ${slot.hora} — ${extra}`;
+    return `${formatSlotDate(slot.fecha)} ${slot.hora} — ${extra}`;
   }
 
   function pad2(n) {
@@ -23,6 +23,37 @@
 
   function formatLocalDate(d) {
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function slotDateKey(value) {
+    const raw = String(value || '').trim();
+    let match = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    let year;
+    let month;
+    let day;
+    if (match) {
+      [, year, month, day] = match;
+    } else {
+      match = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+      if (!match) return raw;
+      [, day, month, year] = match;
+    }
+
+    const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+    if (
+      date.getUTCFullYear() !== Number(year) ||
+      date.getUTCMonth() !== Number(month) - 1 ||
+      date.getUTCDate() !== Number(day)
+    ) {
+      return raw;
+    }
+    return `${year}-${pad2(month)}-${pad2(day)}`;
+  }
+
+  function formatSlotDate(value) {
+    const key = slotDateKey(value);
+    const match = key.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return match ? `${match[3]}/${match[2]}/${match[1]}` : String(value || '');
   }
 
   function localToday() {
@@ -2232,8 +2263,9 @@
       const key = sl.who || '';
       if (!byDoctor.has(key)) byDoctor.set(key, new Map());
       const byDate = byDoctor.get(key);
-      if (!byDate.has(sl.fecha)) byDate.set(sl.fecha, []);
-      byDate.get(sl.fecha).push(sl);
+      const dateKey = slotDateKey(sl.fecha);
+      if (!byDate.has(dateKey)) byDate.set(dateKey, []);
+      byDate.get(dateKey).push(sl);
     }
 
     const days = [];
@@ -2263,7 +2295,7 @@
       const top = el(
         'div',
         { className: 'slot-top' },
-        el('span', { textContent: fecha }),
+        el('span', { textContent: formatSlotDate(fecha) }),
         isNew ? el('span', { className: 'badge badge-new', textContent: 'NUEVO' }) : null
       );
       const who = el('div', { className: 'slot-doctor', textContent: first.who || '' });
