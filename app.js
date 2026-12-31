@@ -1017,45 +1017,52 @@
 
       const loginResp = await this.post(postUrl, Array.from(d.entries()), loginPageUrl);
       this.loginSnippet = this.sanitize(loginResp, 650);
-      const loginErrorBox = parseHtml(this.extractNonVsHtml(loginResp)).querySelector('.ui-messages-error');
-      const loginError = (loginErrorBox?.textContent || '').replace(/\s+/g, ' ').trim();
-      if (loginError) {
-        throw new Error(`CEMIC rechazó el inicio de sesión: ${this.sanitize(loginError, 160)}`);
-      }
       const redir = this.extractRedirect(loginResp);
 
-      if (redir) {
-        const target = new URL(redir, postUrl).toString();
-        const landed = await this.get(target);
-        const landedDoc = parseHtml(landed);
-        const landedUrl = this.lastUrl || target;
-        const onLogin = /login\.faces/i.test(landedUrl);
-        const hasPass = landedDoc.querySelector('input[type="password"]') !== null;
-        const hasVs = this.vsHtml(landed) !== null;
-        if (!onLogin && hasVs && !hasPass) {
-          this.homeHtml = landed;
-          this.homeUrl = landedUrl;
-          this.lastActivity = Date.now();
-          this.loggedInAt = Date.now();
-          return;
-        }
-      }
+      const fieldDiag =
+        `form=${formId} user=${userName}(len=${this.user.length}) ` +
+        `pass=${passName}(len=${this.pass.length}) btn=${btnId} action=${this.shortPath(postUrl)}`;
 
-      const check = await this.get(this.urlProx);
-      const checkDoc = parseHtml(check);
-      const hasPass = checkDoc.querySelector('input[type="password"]') !== null;
-      const hasVs = this.vsHtml(check) !== null;
-      if (/login\.faces/i.test(this.lastUrl || '') || !hasVs || hasPass) {
-        const msg = (parseHtml(this.extractNonVsHtml(loginResp)).body?.textContent || '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 150);
+      const respDoc = parseHtml(this.extractNonVsHtml(loginResp));
+      const errBox = respDoc.querySelector('.ui-messages-error, .ui-messages-fatal');
+      const errMsg = (errBox?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+
+      if (errMsg || !redir) {
+        const extra = this.sanitize(
+          errMsg || (respDoc.body?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 150),
+          200
+        );
         throw new Error(
-          `El portal no aceptó el usuario/contraseña (o cambió la página). ` +
-            `Título: "${checkDoc.title}"; URL: ${this.lastUrl || '?'}; pide clave: ${hasPass}; ViewState: ${hasVs}.` +
-            (msg ? ` Respuesta: ${msg}` : '')
+          `El portal rechazó el login (${fieldDiag}).` +
+            (extra ? ` Respuesta: ${extra}` : '') +
+            `\nTraza:\n${this.traceText()}`
         );
       }
+
+      const target = new URL(redir, postUrl).toString();
+      if (/login\.faces/i.test(target)) {
+        throw new Error(
+          `El portal redirigió nuevamente a login (${fieldDiag}).\nTraza:\n${this.traceText()}`
+        );
+      }
+
+      const landed = await this.get(target);
+      const landedDoc = parseHtml(landed);
+      const landedUrl = this.lastUrl || target;
+      const onLogin = /login\.faces/i.test(landedUrl);
+      const hasPass = landedDoc.querySelector('input[type="password"]') !== null;
+      const hasVs = this.vsHtml(landed) !== null;
+
+      if (onLogin || !hasVs || hasPass) {
+        throw new Error(
+          `Login redirigió a ${this.shortPath(target)}, pero no se pudo confirmar la sesión ` +
+            `(URL: ${this.shortPath(landedUrl)}; pide clave: ${hasPass}; ViewState: ${hasVs}). ` +
+            `${fieldDiag}\nTraza:\n${this.traceText()}`
+        );
+      }
+
+      this.homeHtml = landed;
+      this.homeUrl = landedUrl;
       this.lastActivity = Date.now();
       this.loggedInAt = Date.now();
     }
