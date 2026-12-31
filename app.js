@@ -998,17 +998,9 @@
       const vs = this.vsHtml(html, loginForm) || 'stateless';
 
       const d = new Map();
-      if (loginForm) {
-        for (const h of loginForm.querySelectorAll('input[type="hidden"][name]')) {
-          if (h.hasAttribute('disabled')) continue;
-          const nm = h.getAttribute('name');
-          if (nm !== 'javax.faces.ViewState') d.set(nm, h.getAttribute('value') ?? '');
-        }
-      }
       d.set('javax.faces.partial.ajax', 'true');
       d.set('javax.faces.source', btnId);
       d.set('javax.faces.partial.execute', ab?.execute || '@all');
-      if (ab?.render) d.set('javax.faces.partial.render', ab.render);
       d.set(btnId, btnId);
       d.set(formId, formId);
       d.set(userName, this.user);
