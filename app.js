@@ -1017,6 +1017,11 @@
 
       const loginResp = await this.post(postUrl, Array.from(d.entries()), loginPageUrl);
       this.loginSnippet = this.sanitize(loginResp, 650);
+      const loginErrorBox = parseHtml(this.extractNonVsHtml(loginResp)).querySelector('.ui-messages-error');
+      const loginError = (loginErrorBox?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (loginError) {
+        throw new Error(`CEMIC rechazó el inicio de sesión: ${this.sanitize(loginError, 160)}`);
+      }
       const redir = this.extractRedirect(loginResp);
 
       if (redir) {
