@@ -991,7 +991,7 @@
         doc.querySelector('button, input[type="submit"]');
       const ab = parsePrimeFacesAb(btn?.getAttribute('onclick') || '');
 
-      const formId = ab?.formId || loginForm?.id || 'j_idt8';
+      const formId = ab?.formId || loginForm?.id || 'j_idt7';
       const userName = userInput?.getAttribute('name') || userInput?.id || 'j_idt15';
       const passName = passInput?.getAttribute('name') || passInput?.id || 'j_idt17';
       const btnId = ab?.source || btn?.getAttribute('name') || btn?.id || 'j_idt19';
@@ -1100,13 +1100,21 @@
         return await this.get(this.urlProx);
       }
 
+      // En home.faces, <a id="j_idt34"> (TURNOS) está fuera de <form>;
+      // PrimeFaces lo envía usando el primer <form> del DOM (menuform).
+      const targetForm =
+        actTurnos.form ||
+        homeDoc.querySelector('form#menuform') ||
+        homeDoc.querySelector('form');
+      const targetFormId = actTurnos.formId || targetForm?.id || '';
+
       const homeForms = Array.from(homeDoc.querySelectorAll('form')).map((f) => {
         const hasVs = Boolean(f.querySelector('input[name="javax.faces.ViewState"]'));
         return `${f.id || '(sin-id)'}${hasVs ? ':vs' : ''}`;
       });
       this.pushTrace(
         `home: TURNOS tag=${actTurnos.tag} id=${actTurnos.source || '-'} ajax=${actTurnos.isAjax} ` +
-          `form=${actTurnos.form ? (actTurnos.formId || 'yes') : 'NULL'} ` +
+          `inForm=${Boolean(actTurnos.form)} form=${targetForm ? (targetFormId || 'yes') : 'NULL'} ` +
           `href="${actTurnos.href || ''}" onclick="${actTurnos.onclickSample}" ` +
           `forms=[${homeForms.join(',')}]`
       );
@@ -1115,15 +1123,15 @@
         return await this.get(new URL(actTurnos.href, hUrl).toString());
       }
 
-      let fallbackReason = !actTurnos.form ? 'no-form' : 'post-sin-destino';
-      if (actTurnos.form) {
-        const vsForm = this.vsHtml(hHtml, actTurnos.form) || this.vsHtml(hHtml);
+      let fallbackReason = !targetForm ? 'no-form' : 'post-sin-destino';
+      if (targetForm) {
+        const vsForm = this.vsHtml(hHtml, targetForm) || this.vsHtml(hHtml);
         if (!vsForm) {
           fallbackReason = 'no-vs';
         } else {
-          const actionAttr = actTurnos.form.getAttribute('action') || '';
+          const actionAttr = targetForm.getAttribute('action') || '';
           const postUrl = actionAttr ? new URL(actionAttr, hUrl).toString() : hUrl;
-          const fields = this.formFields(homeDoc, actTurnos.form);
+          const fields = this.formFields(homeDoc, targetForm);
           if (actTurnos.cljsParams) {
             for (const [k, v] of Object.entries(actTurnos.cljsParams)) fields.set(k, v);
           } else {
@@ -1132,7 +1140,7 @@
             }
             if (actTurnos.source && !actTurnos.abEvent) fields.set(actTurnos.source, actTurnos.source);
           }
-          if (actTurnos.formId) fields.set(actTurnos.formId, actTurnos.formId);
+          if (targetFormId) fields.set(targetFormId, targetFormId);
           fields.set('javax.faces.ViewState', vsForm);
 
           let hResp;
@@ -1420,15 +1428,21 @@
         let esp = null;
         let prest = null;
         for (const sel of doc.querySelectorAll('select')) {
-          const vals = Array.from(sel.querySelectorAll('option')).map((o) => o.getAttribute('value') || '');
+          const opts = Array.from(sel.querySelectorAll('option')).map((o) => ({
+            val: o.getAttribute('value') || '',
+            txt: (o.textContent || '').trim(),
+            sel: o.hasAttribute('selected'),
+          }));
+          const vals = opts.map((o) => o.val);
           const nm = sel.getAttribute('name') || sel.id || '';
-          const cur = sel.querySelector('option[selected]')?.getAttribute('value') || '';
-          const first = vals.find((v) => v);
-          if (vals.some((v) => v.includes('Especialidad'))) {
-            esp = { name: nm, src: nm.replace(/_input$/, ''), cur, first };
+          const cur = opts.find((o) => o.sel)?.val || '';
+          const nonEmpty = opts.filter((o) => o.val);
+          const first = nonEmpty[0]?.val || '';
+          if (vals.some((v) => v.includes('Servicio') || v.includes('Especialidad'))) {
+            esp = { name: nm, src: nm.replace(/_input$/, ''), cur, first, opts: nonEmpty };
           }
           if (vals.some((v) => v.includes('Prestacion'))) {
-            prest = { name: nm, src: nm.replace(/_input$/, ''), cur, first };
+            prest = { name: nm, src: nm.replace(/_input$/, ''), cur, first, opts: nonEmpty };
           }
         }
         return { esp, prest };
@@ -1437,6 +1451,8 @@
       const over = { ...base2 };
       let found = scanSelects(w.doc);
 
+      // Solo elegir especialidad si todavía no apareció el combo de prestaciones.
+      // Cuando j_idt120 ya está, j_idt112 lista todas las especialidades sin filtrar y debe quedar vacío.
       if (found.esp && !found.prest && found.esp.first) {
         over[found.esp.name] = found.esp.cur || found.esp.first;
         const r4b = await this.step(
@@ -1454,10 +1470,7 @@
         found = scanSelects(w.doc);
       }
 
-      if (found.esp && !found.esp.cur && found.esp.first) over[found.esp.name] = found.esp.first;
-      if (found.prest && !found.prest.cur && found.prest.first) over[found.prest.name] = found.prest.first;
-
-      if (!found.prest) {
+      if (!found.prest || !found.prest.first) {
         const portalMsg = this.readPopupMessage(lastXml);
         throw new Error(
           `Sin prestaciones disponibles para este profesional.` +
@@ -1466,54 +1479,87 @@
         );
       }
 
-      const btn2 =
-        this.findAction(w.doc, [/^siguiente$/, /\bsiguiente\b/], { formId: 'formPrincipal' })?.source ||
-        'formPrincipal:j_idt140';
+      // Paso [10]: seleccionar prestación (priorizando "seguimiento") y disparar valueChange antes de Siguiente.
+      const chosenPrest =
+        found.prest.cur ||
+        found.prest.opts.find((o) => norm(o.txt).includes('seguimiento'))?.val ||
+        found.prest.first;
+      over[found.prest.name] = chosenPrest;
+
+      const r4c = await this.step(
+        found.prest.src,
+        true,
+        this.renderTipo,
+        this.formFields(w.doc),
+        w.vs,
+        over,
+        'Paso 2 -> Prestación'
+      );
+      w.vs = this.vsXml(r4c) || w.vs;
+      w.doc = this.formDocFromXml(r4c);
+
+      const actSig2 = this.findAction(w.doc, [/^siguiente$/, /\bsiguiente\b/], { formId: 'formPrincipal' });
+      const btn2 = actSig2?.source || 'formPrincipal:j_idt140';
+      const renderSig2 = actSig2?.render || 'formPrincipal';
       const r5 = await this.step(
         btn2,
         false,
-        'formPrincipal popupPrestacionSinTurno',
+        renderSig2,
         this.formFields(w.doc),
         w.vs,
         over,
         `Paso 2 -> Siguiente (${btn2})`
       );
       let vs = this.vsXml(r5) || w.vs;
+      let step3Doc = this.formDocFromXml(r5);
 
       const fechas = this.parseDates(r5);
       if (fechas.length === 0) return [];
-      const out = [...this.parseTurnos(r5, this.headerDate(r5).replace(/\//g, '-'))];
+      const initialDate = this.headerDate(r5).replace(/\//g, '-');
+      const out = [...this.parseTurnos(r5, initialDate)];
 
-      const pickDate = async (f) => {
-        try {
-          const dd = [
-            ['javax.faces.partial.ajax', 'true'],
-            ['javax.faces.source', 'formPrincipal:calendario-turnos'],
-            ['javax.faces.partial.execute', 'formPrincipal:calendario-turnos formPrincipal'],
-            ['javax.faces.partial.render', 'formPrincipal'],
-            ['javax.faces.behavior.event', 'dateSelect'],
-            ['javax.faces.partial.event', 'dateSelect'],
-            ['formPrincipal', 'formPrincipal'],
-            ['formPrincipal:calendario-turnos_input', f.replace(/-/g, '/')],
-            ['formPrincipal:tablaTurnos_selection', ''],
-            ['formPrincipal:tablaTurnos_scrollState', '0,0'],
-            ['javax.faces.ViewState', vs],
-          ];
-          const r = await this.post(this.urlWiz, dd, this.urlWiz);
-          this.assertSession(r, `Calendario dateSelect (${f})`);
-          vs = this.vsXml(r) || vs;
-          out.push(...this.parseTurnos(r, f));
-        } catch (e) {
-          if (e && e.sessionExpired) throw e;
-          // si falla un día, seguimos con los demás
+      const buildStep3Base = () => {
+        const m = this.formFields(step3Doc);
+        m.set('formPrincipal', 'formPrincipal');
+        return m;
+      };
+
+      const updateStep3Doc = (xml) => {
+        const nextDoc = this.formDocFromXml(xml);
+        if (nextDoc.querySelector('input[name="formPrincipal"], select, #formPrincipal\\:calendario-turnos')) {
+          step3Doc = nextDoc;
         }
       };
 
-      for (const f of fechas.slice(1, 11)) {
+      const pickDate = async (f) => {
+        try {
+          const dd = buildStep3Base();
+          dd.set('javax.faces.partial.ajax', 'true');
+          dd.set('javax.faces.source', 'formPrincipal:calendario-turnos');
+          dd.set('javax.faces.partial.execute', 'formPrincipal:calendario-turnos formPrincipal');
+          dd.set('javax.faces.partial.render', 'formPrincipal');
+          dd.set('javax.faces.behavior.event', 'dateSelect');
+          dd.set('javax.faces.partial.event', 'dateSelect');
+          dd.set('formPrincipal:calendario-turnos_input', f.replace(/-/g, '/'));
+          dd.set('formPrincipal:tablaTurnos_selection', '');
+          dd.set('formPrincipal:tablaTurnos_scrollState', '0,0');
+          dd.set('javax.faces.ViewState', vs);
+          const r = await this.post(this.urlWiz, Array.from(dd.entries()), this.urlWiz);
+          this.assertSession(r, `Calendario dateSelect (${f})`);
+          vs = this.vsXml(r) || vs;
+          updateStep3Doc(r);
+          out.push(...this.parseTurnos(r, f));
+        } catch (e) {
+          if (e && e.sessionExpired) throw e;
+        }
+      };
+
+      const remainingDates = fechas.filter((f) => f !== initialDate);
+      for (const f of remainingDates.slice(0, 10)) {
         await pickDate(f);
       }
 
-      // Mes siguiente del calendario
+      // Mes siguiente del calendario (no estaba en el HAR: si no devuelve días, revisar formato del mes)
       const p = fechas[0].split('-');
       if (p.length === 3) {
         const m = parseInt(p[1], 10);
@@ -1522,28 +1568,26 @@
           const nm = m === 12 ? 1 : m + 1;
           const ny = m === 12 ? y + 1 : y;
           try {
-            const dv = [
-              ['javax.faces.partial.ajax', 'true'],
-              ['javax.faces.source', 'formPrincipal:calendario-turnos'],
-              ['javax.faces.partial.execute', 'formPrincipal:calendario-turnos formPrincipal'],
-              ['javax.faces.partial.render', 'formPrincipal'],
-              ['javax.faces.behavior.event', 'viewChange'],
-              ['javax.faces.partial.event', 'viewChange'],
-              ['formPrincipal', 'formPrincipal'],
-              ['formPrincipal:calendario-turnos_month', String(nm)],
-              ['formPrincipal:calendario-turnos_year', String(ny)],
-              ['javax.faces.ViewState', vs],
-            ];
-            const rv = await this.post(this.urlWiz, dv, this.urlWiz);
+            const dv = buildStep3Base();
+            dv.set('javax.faces.partial.ajax', 'true');
+            dv.set('javax.faces.source', 'formPrincipal:calendario-turnos');
+            dv.set('javax.faces.partial.execute', 'formPrincipal:calendario-turnos formPrincipal');
+            dv.set('javax.faces.partial.render', 'formPrincipal');
+            dv.set('javax.faces.behavior.event', 'viewChange');
+            dv.set('javax.faces.partial.event', 'viewChange');
+            dv.set('formPrincipal:calendario-turnos_month', String(nm));
+            dv.set('formPrincipal:calendario-turnos_year', String(ny));
+            dv.set('javax.faces.ViewState', vs);
+            const rv = await this.post(this.urlWiz, Array.from(dv.entries()), this.urlWiz);
             this.assertSession(rv, `Calendario viewChange (${nm}/${ny})`);
             vs = this.vsXml(rv) || vs;
+            updateStep3Doc(rv);
             const nextDates = this.parseDates(rv).filter((d) => parseInt(d.split('-')[1], 10) === nm);
             for (const f of nextDates.slice(0, 10)) {
               await pickDate(f);
             }
           } catch (e) {
             if (e && e.sessionExpired) throw e;
-            // sin mes siguiente
           }
         }
       }
