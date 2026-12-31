@@ -489,6 +489,18 @@ html, body {
   font-weight: 700;
 }
 
+.slot-doctor {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.slot-hours {
+  color: var(--text);
+  font-size: 0.82rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .slot-meta {
   font-size: 0.83rem;
   color: var(--text-muted);

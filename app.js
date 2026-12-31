@@ -2225,22 +2225,54 @@
 
   function renderSlots() {
     const list = Store.lastSlots || [];
-    $('slotsCountBadge').textContent = `${list.length} turno${list.length === 1 ? '' : 's'}`;
+    const byDoctor = new Map();
+    for (const sl of list) {
+      const key = `${sl.source || ''}\u0000${sl.who || ''}`;
+      if (!byDoctor.has(key)) byDoctor.set(key, new Map());
+      const byDate = byDoctor.get(key);
+      if (!byDate.has(sl.fecha)) byDate.set(sl.fecha, []);
+      byDate.get(sl.fecha).push(sl);
+    }
+
+    const days = [];
+    for (const dates of byDoctor.values()) {
+      const firstThreeDates = Array.from(dates.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .slice(0, 3);
+      for (const [fecha, slots] of firstThreeDates) {
+        days.push({ fecha, slots });
+      }
+    }
+    days.sort((a, b) => a.fecha.localeCompare(b.fecha));
+    $('slotsCountBadge').textContent = `${days.length} grupo${days.length === 1 ? '' : 's'}`;
+
     const box = $('slotsList');
     box.replaceChildren();
-    for (const sl of list.slice(0, 60)) {
+    for (const day of days.slice(0, 60)) {
+      const { fecha, slots } = day;
+      const first = slots[0];
+      const isNew = slots.some((sl) => sl.isNew);
+      const hours = Array.from(new Set(slots.map((sl) => sl.hora).filter(Boolean))).sort();
+      const sedes = Array.from(new Set(slots.map((sl) => sl.sede).filter(Boolean)));
       const top = el(
         'div',
         { className: 'slot-top' },
-        el('span', { textContent: `${sl.fecha} ${sl.hora} · ${sl.source || ''}`.trim() }),
-        sl.isNew ? el('span', { className: 'badge badge-new', textContent: 'NUEVO' }) : null
+        el('span', { textContent: `${fecha} · ${first.source || ''}`.trim() }),
+        isNew ? el('span', { className: 'badge badge-new', textContent: 'NUEVO' }) : null
       );
-      const who = el('div', { textContent: sl.who || '' });
-      const meta = sl.sede ? el('div', { className: 'slot-meta', textContent: sl.sede }) : null;
-      box.appendChild(el('div', { className: `slot-item${sl.isNew ? ' is-new' : ''}` }, top, who, meta));
+      const who = el('div', { className: 'slot-doctor', textContent: first.who || '' });
+      const times = el('div', {
+        className: 'slot-hours',
+        textContent: hours.join(' · '),
+        title: hours.join(', '),
+      });
+      const meta = sedes.length
+        ? el('div', { className: 'slot-meta', textContent: sedes.join(' · ') })
+        : null;
+      box.appendChild(el('div', { className: `slot-item${isNew ? ' is-new' : ''}` }, top, who, times, meta));
     }
-    if (list.length > 60) {
-      box.appendChild(el('p', { className: 'hint', textContent: `…y ${list.length - 60} turnos más.` }));
+    if (days.length > 60) {
+      box.appendChild(el('p', { className: 'hint', textContent: `…y ${days.length - 60} días más.` }));
     }
   }
 
